@@ -1,0 +1,73 @@
+{
+  "hotel_name": "The Palm Grove Resort",
+  "tagline": "A calm desert escape in the heart of Jaipur",
+  "location": "Jagatpura, Jaipur, Rajasthan, India",
+  "contact": {
+    "phone": "+91-141-555-0100",
+    "email": "stay@palmgroveresort.example",
+    "human_assistance": "Please contact our demo reservations team at +91-141-555-0100 or stay@palmgroveresort.example."
+  },
+  "is_fictional": true,
+  "check_in": "2:00 PM",
+  "check_out": "11:00 AM",
+  "room_categories": {
+    "Deluxe Garden": {
+      "description": "A bright room overlooking the palm courtyard.",
+      "price_per_night": 6500,
+      "capacity": 2,
+      "inventory": 4,
+      "amenities": ["King bed", "Garden view", "Wi-Fi", "Air conditioning", "Tea and coffee"]
+    },
+    "Premium Pool": {
+      "description": "A spacious pool-side room with a private sit-out.",
+      "price_per_night": 9200,
+      "capacity": 3,
+      "inventory": 3,
+      "amenities": ["King bed", "Pool view", "Wi-Fi", "Mini bar", "Rain shower"]
+    },
+    "Family Suite": {
+      "description": "A generous two-room suite for families and longer stays.",
+      "price_per_night": 12500,
+      "capacity": 5,
+      "inventory": 2,
+      "amenities": ["Two bedrooms", "Living area", "Wi-Fi", "Extra wardrobe", "Children's welcome kit"]
+    },
+    "Royal Villa": {
+      "description": "A private villa with a plunge pool and dedicated lounge.",
+      "price_per_night": 18000,
+      "capacity": 4,
+      "inventory": 1,
+      "amenities": ["Private plunge pool", "Living area", "Butler service", "Wi-Fi", "Garden courtyard"]
+    }
+  },
+  "amenities": {
+    "swimming_pool": "The resort has an outdoor swimming pool. It is open from 6:30 AM to 9:00 PM.",
+    "parking": "Complimentary on-site parking is available for resort guests.",
+    "wifi": "High-speed Wi-Fi is complimentary in rooms and public areas.",
+    "spa": "The Tranquil Spa offers massages and wellness treatments from 9:00 AM to 8:00 PM. Advance booking is recommended.",
+    "family_facilities": "We offer a children's play area, family rooms, and children's menus.",
+    "pets": "Pets are not permitted in rooms or public dining areas.",
+    "breakfast": "Breakfast is included with direct room reservations and served from 7:00 AM to 10:30 AM.",
+    "restaurant": "The Courtyard Restaurant serves meals from 7:00 AM to 11:00 PM. Poolside snacks are available from 11:00 AM to 7:00 PM.",
+    "airport_transfer": "Airport transfers can be arranged with advance notice at an additional charge.",
+    "extra_bed": "One extra bed may be added to select rooms at INR 1,500 per night, subject to room capacity."
+  },
+  "policies": {
+    "cancellation": "Free cancellation is available up to 48 hours before check-in. Later cancellations may incur the first night's charge.",
+    "pets": "Pets are not permitted.",
+    "smoking": "Smoking is prohibited inside rooms. A designated outdoor smoking area is available.",
+    "payment": "Payment card details are not collected by this virtual receptionist.",
+    "reservation": "Enquiries submitted here are not confirmed reservations."
+  },
+  "sample_reservations": [
+    {"room_type": "Deluxe Garden", "check_in": "2026-12-24", "check_out": "2026-12-27", "rooms": 4},
+    {"room_type": "Premium Pool", "check_in": "2026-12-25", "check_out": "2026-12-30", "rooms": 1},
+    {"room_type": "Family Suite", "check_in": "2027-01-01", "check_out": "2027-01-05", "rooms": 1},
+    {"room_type": "Royal Villa", "check_in": "2026-12-31", "check_out": "2027-01-03", "rooms": 1}
+  ],
+  "faqs": [
+    {"question": "What are your room prices?", "answer": "Room rates vary by category and dates. Please share your dates and preferred room type for an estimate."},
+    {"question": "What time is check-in?", "answer": "Check-in begins at 2:00 PM."},
+    {"question": "What time is check-out?", "answer": "Check-out is at 11:00 AM."}
+  ]
+}

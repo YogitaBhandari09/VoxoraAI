@@ -1,0 +1,12 @@
+.env
+.streamlit/secrets.toml
+.venv/
+venv/
+__pycache__/
+.pytest_cache/
+*.py[cod]
+*.db
+*.sqlite*
+*.wav
+*.mp3
+.DS_Store
