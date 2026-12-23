@@ -3,20 +3,17 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from google import genai
-
 from config import GEMINI_API_KEY, GEMINI_AUDIO_MODEL, GEMINI_TEXT_MODEL
+from backend.app.services.audio_validation import validate_audio
 from services.performance import run_timed_stage
+from shared.gemini_runtime import call_with_retry, create_gemini_client
 
 
 class GeminiService:
     def __init__(self, api_key: str = GEMINI_API_KEY):
         self.api_key = api_key
         self.client = (
-            genai.Client(
-                api_key=api_key,
-                http_options={"retry_options": {"attempts": 1}},
-            )
+            create_gemini_client(api_key)
             if api_key
             else None
         )
@@ -35,13 +32,19 @@ class GeminiService:
 
         def generate() -> str:
             try:
-                interaction = self.client.interactions.create(model=model, input=prompt)
+                interaction = call_with_retry(
+                    lambda: self.client.interactions.create(model=model, input=prompt),
+                    "text_generation",
+                )
                 return (interaction.output_text or "").strip()
             except AttributeError:
-                response = self.client.models.generate_content(model=model, contents=prompt)
+                response = call_with_retry(
+                    lambda: self.client.models.generate_content(model=model, contents=prompt),
+                    "text_generation",
+                )
                 return (getattr(response, "text", "") or "").strip()
 
-        return run_timed_stage("text_generation", generate, turn_id)
+        return run_timed_stage("text_generation", generate, turn_id, max_attempts=1)
 
     def transcribe_and_extract(
         self,
@@ -52,10 +55,7 @@ class GeminiService:
     ) -> dict[str, Any]:
         if not self.is_configured():
             raise RuntimeError("Gemini API key is missing.")
-        if not wav_bytes:
-            raise ValueError("The recording is empty.")
-        if len(wav_bytes) > 8 * 1024 * 1024:
-            raise ValueError("The recording is too large.")
+        validate_audio(wav_bytes, "audio/wav")
 
         def transcribe() -> dict[str, Any]:
             temp_path = None
@@ -65,9 +65,12 @@ class GeminiService:
                     temp_file.write(wav_bytes)
                     temp_path = Path(temp_file.name)
 
-                uploaded_file = self.client.files.upload(
-                    file=str(temp_path),
-                    config={"mime_type": "audio/wav"},
+                uploaded_file = call_with_retry(
+                    lambda: self.client.files.upload(
+                        file=str(temp_path),
+                        config={"mime_type": "audio/wav"},
+                    ),
+                    "audio_upload",
                 )
                 context_text = json.dumps(context[-10:], ensure_ascii=False)
                 prompt = (
@@ -81,25 +84,31 @@ class GeminiService:
                     f"Recent conversation: {context_text}"
                 )
                 try:
-                    interaction = self.client.interactions.create(
-                        model=GEMINI_AUDIO_MODEL,
-                        input=[
-                            {"type": "text", "text": prompt},
-                            {
-                                "type": "audio",
-                                "uri": uploaded_file.uri,
-                                "mime_type": uploaded_file.mime_type,
-                            },
-                        ],
+                    interaction = call_with_retry(
+                        lambda: self.client.interactions.create(
+                            model=GEMINI_AUDIO_MODEL,
+                            input=[
+                                {"type": "text", "text": prompt},
+                                {
+                                    "type": "audio",
+                                    "uri": uploaded_file.uri,
+                                    "mime_type": uploaded_file.mime_type,
+                                },
+                            ],
+                        ),
+                        "audio_transcription",
                     )
                     raw = (interaction.output_text or "").strip()
                 except AttributeError:
-                    response = self.client.models.generate_content(
-                        model=GEMINI_AUDIO_MODEL,
-                        contents=[
-                            prompt,
-                            {"mime_type": "audio/wav", "data": wav_bytes},
-                        ],
+                    response = call_with_retry(
+                        lambda: self.client.models.generate_content(
+                            model=GEMINI_AUDIO_MODEL,
+                            contents=[
+                                prompt,
+                                {"mime_type": "audio/wav", "data": wav_bytes},
+                            ],
+                        ),
+                        "audio_transcription",
                     )
                     raw = (getattr(response, "text", "") or "").strip()
                 return self._parse_json(raw)
@@ -115,7 +124,7 @@ class GeminiService:
                     except OSError:
                         pass
 
-        return run_timed_stage("audio_transcription", transcribe, turn_id)
+        return run_timed_stage("audio_transcription", transcribe, turn_id, max_attempts=1)
 
     @staticmethod
     def _parse_json(raw: str) -> dict[str, Any]:

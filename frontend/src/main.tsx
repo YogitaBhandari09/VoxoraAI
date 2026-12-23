@@ -3,7 +3,7 @@ import { createRoot } from "react-dom/client";
 import "./styles.css";
 
 type Message = { role: "assistant" | "user"; content: string };
-type Status = "ready" | "listening" | "processing" | "speaking" | "error";
+type Status = "ready" | "listening" | "processing" | "generating" | "speaking" | "error";
 const API_URL = import.meta.env.VITE_API_URL || "http://127.0.0.1:8000";
 
 function App() {
@@ -17,6 +17,8 @@ function App() {
   const [recording, setRecording] = useState(false);
   const recorderRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<Blob[]>([]);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const turnRef = useRef(0);
 
   useEffect(() => {
     fetch(`${API_URL}/api/conversations/start`, {
@@ -30,6 +32,7 @@ function App() {
 
   async function sendMessage(value: string) {
     if (!value.trim() || !sessionId) return;
+    const turn = ++turnRef.current;
     setMessages((old) => [...old, { role: "user", content: value.trim() }]);
     setStatus("processing");
     setText("");
@@ -41,17 +44,9 @@ function App() {
       });
       if (!response.ok) throw new Error("The receptionist could not process your request.");
       const data = await response.json();
+      if (turn !== turnRef.current) return;
       setMessages((old) => [...old, { role: "assistant", content: data.response }]);
-      setStatus("speaking");
-      if ("speechSynthesis" in window) {
-        const utterance = new SpeechSynthesisUtterance(data.response);
-        utterance.lang = language === "hi" ? "hi-IN" : "en-IN";
-        utterance.onend = () => setStatus("ready");
-        window.speechSynthesis.cancel();
-        window.speechSynthesis.speak(utterance);
-      } else {
-        setStatus("ready");
-      }
+      await playResponse(data.response, turn);
     } catch (error) {
       setStatus("error");
       setMessages((old) => [...old, {
@@ -59,6 +54,41 @@ function App() {
         content: error instanceof Error ? error.message : "An unexpected error occurred.",
       }]);
     }
+  }
+
+  async function playResponse(responseText: string, turn: number) {
+    setStatus("generating");
+    try {
+      const response = await fetch(`${API_URL}/api/speech/synthesize`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: responseText, language }),
+      });
+      if (!response.ok) {
+        setStatus("ready");
+        return;
+      }
+      const data = await response.json();
+      if (turn !== turnRef.current) return;
+      const audio = new Audio(`data:${data.mime_type || "audio/wav"};base64,${data.audio_base64}`);
+      audioRef.current = audio;
+      audio.onplay = () => setStatus("speaking");
+      audio.onended = () => setStatus("ready");
+      audio.onerror = () => setStatus("error");
+      await audio.play();
+    } catch {
+      setStatus("ready");
+    }
+  }
+
+  function stopPlayback() {
+    turnRef.current += 1;
+    if (audioRef.current) {
+      audioRef.current.pause();
+      audioRef.current.currentTime = 0;
+    }
+    window.speechSynthesis?.cancel();
+    setStatus("ready");
   }
 
   async function toggleRecording() {
@@ -76,6 +106,7 @@ function App() {
         if (event.data.size) chunksRef.current.push(event.data);
       };
       recorder.onstop = async () => {
+        const turn = ++turnRef.current;
         stream.getTracks().forEach((track) => track.stop());
         const blob = new Blob(chunksRef.current, { type: recorder.mimeType || "audio/webm" });
         const form = new FormData();
@@ -92,7 +123,7 @@ function App() {
             { role: "user", content: data.transcript },
             { role: "assistant", content: data.response },
           ]);
-          setStatus("ready");
+          await playResponse(data.response, turn);
         } catch (error) {
           setStatus("error");
           setMessages((old) => [...old, {
@@ -115,8 +146,8 @@ function App() {
   }
 
   function endConversation() {
-    window.speechSynthesis?.cancel();
-    setStatus("ready");
+    stopPlayback();
+    if (recording) recorderRef.current?.stop();
     setMessages([{ role: "assistant", content: "Thank you for visiting The Palm Grove Resort. We look forward to welcoming you." }]);
   }
 
@@ -127,7 +158,10 @@ function App() {
           <span className="eyebrow">THE PALM GROVE RESORT</span>
           <h1>ResortVoice <em>AI</em></h1>
         </div>
-        <button className="end-button" onClick={endConversation}>End conversation</button>
+        <div>
+          <button className="end-button" onClick={stopPlayback}>Stop audio</button>
+          <button className="end-button" onClick={endConversation}>End conversation</button>
+        </div>
       </header>
 
       <section className="conversation">

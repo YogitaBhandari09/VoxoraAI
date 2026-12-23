@@ -1,7 +1,11 @@
+import base64
 import json
 import uuid
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.concurrency import run_in_threadpool
+from pydantic import BaseModel, Field
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import select
 
@@ -9,12 +13,28 @@ from backend.app.core.config import FRONTEND_URL
 from backend.app.database.db import SessionLocal, engine
 from backend.app.database.db import Base
 from backend.app.models import models
-from backend.app.schemas.schemas import MessageRequest, ReservationCreateRequest, StartConversationRequest
+from backend.app.schemas.schemas import (
+    MessageRequest,
+    ReservationCancelRequest,
+    ReservationCreateRequest,
+    ReservationLookupRequest,
+    ReservationModifyRequest,
+    StartConversationRequest,
+)
 from backend.app.agent.graph import build_graph
 from backend.app.services.gemini_service import GeminiService
+from backend.app.services.audio_validation import validate_audio
 from backend.app.services.reservation_service import seed_inventory
 
-app = FastAPI(title="ResortVoice AI", version="1.0.0")
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    Base.metadata.create_all(bind=engine)
+    with SessionLocal() as db:
+        seed_inventory(db)
+    yield
+
+
+app = FastAPI(title="ResortVoice AI", version="1.0.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[FRONTEND_URL, "http://localhost:5173", "http://127.0.0.1:5173"],
@@ -22,13 +42,6 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-
-@app.on_event("startup")
-def startup():
-    Base.metadata.create_all(bind=engine)
-    with SessionLocal() as db:
-        seed_inventory(db)
 
 
 @app.get("/api/health")
@@ -64,12 +77,15 @@ def save_state(session_id: str, result: dict):
 
 
 @app.post("/api/conversations/message")
-def send_message(payload: MessageRequest):
-    result = graph.invoke({
-        "session_id": payload.session_id,
-        "message": payload.message,
-        "language": payload.language,
-    })
+async def send_message(payload: MessageRequest):
+    result = await run_in_threadpool(
+        graph.invoke,
+        {
+            "session_id": payload.session_id,
+            "message": payload.message,
+            "language": payload.language,
+        },
+    )
     save_state(payload.session_id, result)
     return {
         "session_id": payload.session_id,
@@ -88,16 +104,21 @@ async def send_audio(
     audio: UploadFile = File(...),
 ):
     content = await audio.read()
-    if len(content) > 8 * 1024 * 1024:
-        raise HTTPException(status_code=413, detail="Audio recording is too large.")
-    transcript = GeminiService().transcribe(
+    try:
+        validate_audio(content, audio.content_type or "")
+    except ValueError as error:
+        message = str(error)
+        status_code = 413 if "8 MB" in message else 415 if "Unsupported" in message else 422
+        raise HTTPException(status_code=status_code, detail=message) from error
+    transcript = await run_in_threadpool(
+        GeminiService().transcribe,
         content,
-        audio.content_type or "audio/webm",
+        (audio.content_type or "audio/webm").split(";")[0],
         "Conversation language: " + language,
     )
     if not transcript:
         raise HTTPException(status_code=422, detail="Could not transcribe the recording.")
-    return send_message(MessageRequest(
+    return await send_message(MessageRequest(
         session_id=session_id,
         message=transcript,
         language="hi" if language == "hi" else "en",
@@ -135,3 +156,58 @@ def list_reservations():
             "check_out": str(row.check_out),
             "simulated": True,
         } for row in rows]
+
+
+@app.post("/api/reservations/lookup")
+def lookup_reservation(payload: ReservationLookupRequest):
+    from backend.app.services.reservation_service import get_reservation
+    with SessionLocal() as db:
+        try:
+            return get_reservation(db, payload.booking_reference, payload.contact_number)
+        except LookupError as error:
+            raise HTTPException(status_code=404, detail=str(error))
+
+
+@app.post("/api/reservations/modify")
+def modify_reservation(payload: ReservationModifyRequest):
+    from backend.app.services.reservation_service import modify_reservation
+    with SessionLocal() as db:
+        try:
+            return modify_reservation(db, payload.model_dump())
+        except LookupError as error:
+            raise HTTPException(status_code=404, detail=str(error))
+        except ValueError as error:
+            raise HTTPException(status_code=409, detail=str(error))
+
+
+@app.post("/api/reservations/cancel")
+def cancel_reservation(payload: ReservationCancelRequest):
+    from backend.app.services.reservation_service import cancel_reservation
+    with SessionLocal() as db:
+        try:
+            return cancel_reservation(
+                db,
+                payload.booking_reference,
+                payload.contact_number,
+                payload.confirmed,
+            )
+        except LookupError as error:
+            raise HTTPException(status_code=404, detail=str(error))
+        except ValueError as error:
+            raise HTTPException(status_code=409, detail=str(error))
+
+
+class SpeechRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=3000)
+    language: str = "en"
+
+
+@app.post("/api/speech/synthesize")
+async def synthesize_speech(payload: SpeechRequest):
+    audio = await run_in_threadpool(GeminiService().synthesize, payload.text)
+    if audio is None:
+        raise HTTPException(status_code=503, detail="Speech generation is unavailable.")
+    return {
+        "audio_base64": base64.b64encode(audio).decode("ascii"),
+        "mime_type": "audio/wav",
+    }

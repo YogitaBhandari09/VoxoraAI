@@ -235,3 +235,156 @@ If a GitHub repository already exists, use `git remote set-url origin ...` inste
 - Analytics and human-handoff queue
 - Broader language and dialect coverage
 - Automated end-to-end browser tests
+
+## FastAPI architecture
+
+```mermaid
+flowchart LR
+    Guest[Guest microphone or text] --> React[React + Vite frontend]
+    React --> API[FastAPI backend]
+    API --> Graph[LangGraph receptionist graph]
+    Graph --> RAG[Hotel knowledge retrieval]
+    Graph --> Tools[SQLAlchemy reservation tools]
+    RAG --> Chroma[Persistent Chroma index]
+    Graph --> Gemini[Gemini text, audio and TTS]
+    Tools --> DB[(SQLite local / PostgreSQL production)]
+```
+
+## LangGraph flow
+
+```mermaid
+flowchart TD
+    Start[load_session] --> Intent[classify_intent]
+    Intent --> Extract[extract_guest_details]
+    Extract --> Retrieve[retrieve_hotel_knowledge]
+    Retrieve --> Route{Intent}
+    Route -->|FAQ| Response[generate_receptionist_response]
+    Route -->|Availability| Availability[check_room_availability]
+    Route -->|Booking| Missing[collect_missing_information]
+    Availability --> Missing
+    Missing -->|Details missing| Response
+    Missing -->|Details complete| Confirm[validate and request confirmation]
+    Confirm -->|Explicit yes| Create[create_reservation]
+    Confirm -->|No confirmation| Response
+    Create --> Response
+    Response --> Voice[prepare_voice_response]
+```
+
+## Voice processing
+
+```mermaid
+sequenceDiagram
+    participant Guest
+    participant React
+    participant FastAPI
+    participant Gemini
+    participant LangGraph
+    Guest->>React: Record microphone audio
+    React->>FastAPI: POST /api/conversations/audio
+    FastAPI->>Gemini: Upload and transcribe audio
+    Gemini-->>FastAPI: Transcript
+    FastAPI->>LangGraph: Invoke conversation workflow
+    LangGraph-->>FastAPI: Grounded text response
+    FastAPI->>Gemini: Generate speech
+    Gemini-->>FastAPI: WAV audio
+    FastAPI-->>React: Transcript, response and audio
+    React->>Guest: Play receptionist answer
+```
+
+## RAG retrieval
+
+```mermaid
+flowchart LR
+    Knowledge[Predefined Markdown and JSON files] --> Chunk[Meaningful chunking]
+    Chunk --> Embed[Gemini embedding provider]
+    Embed --> Chroma[Persistent Chroma collection]
+    Question[Guest question] --> EmbedQuestion[Embedding or lexical fallback]
+    EmbedQuestion --> Search[Similarity search]
+    Chroma --> Search
+    Search --> Context[Top-k sources and metadata]
+    Context --> Graph[LangGraph response generation]
+```
+
+Set `RAG_USE_SEMANTIC=true` to enable Gemini embeddings and persistent Chroma. If the embedding provider or Chroma is unavailable, the application explicitly records semantic retrieval as disabled and may use lexical fallback only by configuration. There is no PDF upload feature.
+
+## API endpoints
+
+- `GET /api/health`
+- `POST /api/conversations/start`
+- `POST /api/conversations/message`
+- `POST /api/conversations/audio`
+- `GET /api/conversations/{session_id}`
+- `POST /api/reservations`
+- `POST /api/reservations/lookup`
+- `POST /api/reservations/modify`
+- `POST /api/reservations/cancel`
+- `GET /api/reservations`
+- `POST /api/speech/synthesize`
+
+## Local Gemini integration checks
+
+The integration scripts make real, non-mocked provider requests and read credentials through the existing `.env` configuration. They never print the API key.
+
+```powershell
+.\.venv\Scripts\python.exe scripts\test_gemini.py
+.\.venv\Scripts\python.exe scripts\test_speech.py
+.\.venv\Scripts\python.exe scripts\test_speech.py --skip-tts --audio .\path\to\guest-sample.wav --language English
+```
+
+Speech smoke tests accept WAV, WebM, MP3, M4A, or OGG samples up to 8 MB. If the STT sample is omitted, the script skips transcription and explains how to pass one. TTS output is saved by default to `data/gemini_tts_smoke.wav`.
+
+The Google Gen AI client uses an explicit 45-second per-request timeout and one SDK attempt. The application adds at most three retries with exponential backoff for transient network, timeout, 408, and 5xx failures. Credential/model errors and quota-exhaustion 429 responses are not retried. For a shorter local smoke test, temporarily set `GEMINI_REQUEST_TIMEOUT_MS` and `GEMINI_MAX_ATTEMPTS` in the current PowerShell session.
+
+## Reservation workflow
+
+```mermaid
+flowchart TD
+    Request[Guest requests room] --> Collect[Collect dates, guests and room]
+    Collect --> Check[Deterministic SQL availability check]
+    Check -->|Unavailable| Alternative[Explain or recommend alternatives]
+    Check -->|Available| Summary[Present summary]
+    Summary --> Confirm{Guest explicitly confirms}
+    Confirm -->|No| Cancel[No reservation created]
+    Confirm -->|Yes| Transaction[Database transaction]
+    Transaction --> Reference[Unique RV reference]
+    Reference --> Response[Clearly label as simulated]
+```
+
+## Rebuild the hotel knowledge index
+
+For the local semantic index:
+
+```powershell
+$env:RAG_USE_SEMANTIC="true"
+$env:GEMINI_API_KEY="YOUR_API_KEY"
+.\.venv\Scripts\python.exe -c "from backend.app.agent.graph import knowledge_index; print(knowledge_index.rebuild())"
+```
+
+## Production deployment
+
+Recommended architecture:
+
+- **Backend:** Render or Railway with the included Dockerfile.
+- **Frontend:** Vercel with `VITE_API_URL` set to the public backend URL.
+- **Database:** managed PostgreSQL using `DATABASE_URL`.
+- **Vector storage:** persistent Chroma volume when available, or a managed vector provider for a horizontally scaled deployment.
+- **CORS:** set `FRONTEND_URL` to the exact Vercel origin.
+
+Do not deploy local SQLite or local Chroma as the only durable stores. The Docker image currently uses SQLite until `DATABASE_URL` is supplied. Persistent Chroma requires a writable persistent volume or managed equivalent.
+
+Example backend environment variables:
+
+```text
+GEMINI_API_KEY=
+GEMINI_TEXT_MODEL=gemini-helium
+GEMINI_AUDIO_MODEL=gemini-helium
+GEMINI_TTS_MODEL=gemini-3.8-flash-lite-tts
+GEMINI_TTS_VOICE=Kore
+GEMINI_EMBEDDING_MODEL=gemini-embedding-001
+RAG_USE_SEMANTIC=true
+DATABASE_URL=postgresql://USER:PASSWORD@HOST:5432/resortvoice
+FRONTEND_URL=https://your-frontend.example
+ENVIRONMENT=production
+```
+
+No public deployment URL is claimed here because no external hosting account or public URL was supplied or tested.

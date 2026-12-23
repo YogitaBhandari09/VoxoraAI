@@ -1,21 +1,15 @@
 import base64
-from google import genai
 
 from config import GEMINI_API_KEY, GEMINI_TTS_MODEL, TTS_VOICE
 from services.performance import run_timed_stage
+from shared.gemini_runtime import call_with_retry, create_gemini_client
 
 
 class VoiceService:
     def __init__(self, api_key: str = GEMINI_API_KEY):
         self.api_key = api_key
         self.client = (
-            genai.Client(
-                api_key=api_key,
-                http_options={
-                    "api_version": "v1beta",
-                    "retry_options": {"attempts": 1},
-                },
-            )
+            create_gemini_client(api_key, api_version="v1beta")
             if api_key
             else None
         )
@@ -36,21 +30,24 @@ class VoiceService:
             return None
 
         def synthesize() -> bytes:
-            interaction = self.client.interactions.create(
-                model=model,
-                input=[{
-                    "type": "user_input",
-                    "content": [{
-                        "type": "text",
-                        "text": text,
-                        "annotations": [{
-                            "type": "speech_metadata",
-                            "style": "warm, welcoming, calm, and professional",
+            interaction = call_with_retry(
+                lambda: self.client.interactions.create(
+                    model=model,
+                    input=[{
+                        "type": "user_input",
+                        "content": [{
+                            "type": "text",
+                            "text": text,
+                            "annotations": [{
+                                "type": "speech_metadata",
+                                "style": "warm, welcoming, calm, and professional",
+                            }],
                         }],
                     }],
-                }],
-                response_format={"type": "audio"},
-                generation_config={"speech_config": [{"voice": voice}]},
+                    response_format={"type": "audio"},
+                    generation_config={"speech_config": [{"voice": voice}]},
+                ),
+                "text_to_speech",
             )
             output_audio = getattr(interaction, "output_audio", None)
             if output_audio is not None:
@@ -64,4 +61,4 @@ class VoiceService:
                         return base64.b64decode(data)
             raise RuntimeError("Gemini TTS returned no playable audio.")
 
-        return run_timed_stage("text_to_speech", synthesize, turn_id)
+        return run_timed_stage("text_to_speech", synthesize, turn_id, max_attempts=1)

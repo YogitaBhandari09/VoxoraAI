@@ -23,7 +23,10 @@ def seed_inventory(db: Session) -> None:
 
 
 def check_availability(db: Session, check_in: date, check_out: date,
-                       guests: int, category_name: str | None = None) -> list[dict]:
+                       guests: int, category_name: str | None = None,
+                       exclude_booking_reference: str | None = None) -> list[dict]:
+    if check_in < date.today():
+        raise ValueError("Check-in cannot be in the past.")
     if check_out <= check_in:
         raise ValueError("Check-out must be later than check-in.")
     if guests < 1:
@@ -35,14 +38,19 @@ def check_availability(db: Session, check_in: date, check_out: date,
     for category in db.scalars(query).all():
         if guests > category.capacity:
             continue
-        overlapping = db.scalars(
+        overlapping_query = (
             select(Reservation).where(
                 Reservation.room_category_id == category.id,
                 Reservation.status == "confirmed",
                 Reservation.check_in < check_out,
                 Reservation.check_out > check_in,
             )
-        ).all()
+        )
+        if exclude_booking_reference:
+            overlapping_query = overlapping_query.where(
+                Reservation.booking_reference != exclude_booking_reference.strip().upper()
+            )
+        overlapping = db.scalars(overlapping_query).all()
         available = max(0, category.inventory - len(overlapping))
         if available:
             result.append({
@@ -101,3 +109,94 @@ def create_reservation(db: Session, payload: dict) -> dict:
         "estimated_amount": reservation.estimated_amount,
         "simulated": True,
     }
+
+
+def get_reservation(db: Session, booking_reference: str, contact_number: str) -> dict:
+    reservation = db.scalar(
+        select(Reservation).join(Guest).where(
+            Reservation.booking_reference == booking_reference.strip().upper(),
+            Guest.contact_number == contact_number.strip(),
+        )
+    )
+    if not reservation:
+        raise LookupError("Reservation not found or contact details do not match.")
+    category = db.get(RoomCategory, reservation.room_category_id)
+    return {
+        "booking_reference": reservation.booking_reference,
+        "status": reservation.status,
+        "room_category": category.name,
+        "check_in": str(reservation.check_in),
+        "check_out": str(reservation.check_out),
+        "adult_count": reservation.adult_count,
+        "child_count": reservation.child_count,
+        "estimated_amount": reservation.estimated_amount,
+        "simulated": True,
+    }
+
+
+def cancel_reservation(db: Session, booking_reference: str, contact_number: str, confirmed: bool = False) -> dict:
+    if not confirmed:
+        raise ValueError("Cancellation requires explicit confirmation.")
+    reservation = db.scalar(
+        select(Reservation).join(Guest).where(
+            Reservation.booking_reference == booking_reference.strip().upper(),
+            Guest.contact_number == contact_number.strip(),
+        )
+    )
+    if not reservation:
+        raise LookupError("Reservation not found or contact details do not match.")
+    if reservation.status == "cancelled":
+        return get_reservation(db, booking_reference, contact_number)
+    reservation.status = "cancelled"
+    db.commit()
+    db.refresh(reservation)
+    return get_reservation(db, booking_reference, contact_number)
+
+
+def modify_reservation(db: Session, payload: dict) -> dict:
+    if not payload.get("confirmed"):
+        raise ValueError("Modification requires explicit confirmation.")
+    reservation = db.scalar(
+        select(Reservation).join(Guest).where(
+            Reservation.booking_reference == payload["booking_reference"].strip().upper(),
+            Guest.contact_number == payload["contact_number"].strip(),
+        )
+    )
+    if not reservation:
+        raise LookupError("Reservation not found or contact details do not match.")
+    if reservation.status == "cancelled":
+        raise ValueError("A cancelled reservation cannot be modified.")
+
+    new_check_in = payload.get("check_in") or reservation.check_in
+    new_check_out = payload.get("check_out") or reservation.check_out
+    new_adults = payload.get("adult_count") or reservation.adult_count
+    new_children = payload.get("child_count")
+    if new_children is None:
+        new_children = reservation.child_count
+    category_name = payload.get("room_category")
+    if category_name:
+        category = db.scalar(select(RoomCategory).where(RoomCategory.name == category_name))
+        if not category:
+            raise ValueError("Unknown room category.")
+        category_id = category.id
+    else:
+        category = db.get(RoomCategory, reservation.room_category_id)
+        category_id = category.id
+
+    availability = check_availability(
+        db,
+        new_check_in,
+        new_check_out,
+        new_adults + new_children,
+        category.name,
+        payload["booking_reference"],
+    )
+    reservation.check_in = new_check_in
+    reservation.check_out = new_check_out
+    reservation.adult_count = new_adults
+    reservation.child_count = new_children
+    reservation.room_category_id = category_id
+    reservation.estimated_amount = availability[0]["estimated_total"]
+    db.commit()
+    db.refresh(reservation)
+    return get_reservation(db, payload["booking_reference"], payload["contact_number"])

@@ -12,15 +12,24 @@ from backend.app.agent.state import GraphState
 from backend.app.database.db import SessionLocal
 from backend.app.models.models import ConversationSession
 from backend.app.services.gemini_service import GeminiService
-from backend.app.services.rag_service import HotelKnowledgeIndex
+from backend.app.services.rag_service import GeminiEmbeddingProvider, HotelKnowledgeIndex
 from backend.app.services.reservation_service import create_reservation
+from backend.app.core.config import GEMINI_API_KEY, GEMINI_EMBEDDING_MODEL, RAG_USE_SEMANTIC
 
 
 KNOWLEDGE_DIR = Path(__file__).resolve().parents[3] / "knowledge_base"
 VECTOR_DIR = Path(__file__).resolve().parents[3] / "data" / "chroma"
-knowledge_index = HotelKnowledgeIndex(KNOWLEDGE_DIR, VECTOR_DIR)
+embedding_provider = (
+    GeminiEmbeddingProvider(GEMINI_API_KEY, GEMINI_EMBEDDING_MODEL)
+    if GEMINI_API_KEY and RAG_USE_SEMANTIC else None
+)
+knowledge_index = HotelKnowledgeIndex(
+    KNOWLEDGE_DIR,
+    VECTOR_DIR,
+    embedding_provider.embed if embedding_provider and embedding_provider.client else None,
+)
 if KNOWLEDGE_DIR.exists():
-    knowledge_index.rebuild()
+    knowledge_index.ensure_index(rebuild=False)
 gemini = GeminiService()
 sessions: dict[str, dict[str, Any]] = {}
 
@@ -256,10 +265,18 @@ def route_intent(state: GraphState) -> str:
     if intent == "cancel_reservation":
         return "cancel_reservation"
     if intent == "create_reservation":
-        return "validate_reservation"
+        return "collect_missing_details"
     if intent == "availability":
         return "check_room_availability"
     return "retrieve_hotel_knowledge"
+
+
+def route_after_missing(state: GraphState) -> str:
+    if state["missing_information"]:
+        return "generate_response"
+    if state["current_intent"] == "create_reservation":
+        return "validate_reservation"
+    return "generate_response"
 
 
 def build_graph():
@@ -286,14 +303,21 @@ def build_graph():
         route_intent,
         {
             "check_room_availability": "check_room_availability",
-            "validate_reservation": "validate_reservation",
+            "collect_missing_details": "collect_missing_details",
             "modify_reservation": "modify_reservation",
             "cancel_reservation": "cancel_reservation",
             "retrieve_hotel_knowledge": "generate_response",
         },
     )
     graph.add_edge("check_room_availability", "collect_missing_details")
-    graph.add_edge("collect_missing_details", "generate_response")
+    graph.add_conditional_edges(
+        "collect_missing_details",
+        route_after_missing,
+        {
+            "generate_response": "generate_response",
+            "validate_reservation": "validate_reservation",
+        },
+    )
     graph.add_edge("validate_reservation", "create_reservation")
     graph.add_edge("create_reservation", "generate_response")
     graph.add_edge("modify_reservation", "generate_response")

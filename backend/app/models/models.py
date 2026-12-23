@@ -1,5 +1,5 @@
 from datetime import date, datetime
-from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Integer, String, Text, Index
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from backend.app.database.db import Base
@@ -31,6 +31,7 @@ class Guest(Base):
     name: Mapped[str] = mapped_column(String(120))
     contact_number: Mapped[str] = mapped_column(String(40))
     email: Mapped[str | None] = mapped_column(String(180), nullable=True)
+    reservations: Mapped[list["Reservation"]] = relationship(back_populates="guest")
 
 
 class ConversationSession(Base):
@@ -54,3 +55,15 @@ class Reservation(Base):
     child_count: Mapped[int] = mapped_column(Integer, default=0)
     status: Mapped[str] = mapped_column(String(20), default="confirmed")
     estimated_amount: Mapped[int] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    guest: Mapped["Guest"] = relationship(back_populates="reservations")
+
+
+Index(
+    "ix_reservation_overlap",
+    Reservation.room_category_id,
+    Reservation.status,
+    Reservation.check_in,
+    Reservation.check_out,
+)

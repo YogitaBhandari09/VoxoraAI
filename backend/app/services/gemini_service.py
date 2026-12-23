@@ -2,8 +2,6 @@ import base64
 import tempfile
 from pathlib import Path
 
-from google import genai
-
 from backend.app.core.config import (
     GEMINI_API_KEY,
     GEMINI_AUDIO_MODEL,
@@ -11,14 +9,17 @@ from backend.app.core.config import (
     GEMINI_TTS_MODEL,
     GEMINI_TTS_VOICE,
 )
+from backend.app.services.audio_validation import validate_audio
+from shared.gemini_runtime import call_with_retry, create_gemini_client
 
 
 class GeminiService:
     def __init__(self):
-        self.client = genai.Client(
-            api_key=GEMINI_API_KEY,
-            http_options={"api_version": "v1beta", "retry_options": {"attempts": 1}},
-        ) if GEMINI_API_KEY else None
+        self.client = (
+            create_gemini_client(GEMINI_API_KEY, api_version="v1beta")
+            if GEMINI_API_KEY
+            else None
+        )
 
     def configured(self) -> bool:
         return self.client is not None
@@ -26,28 +27,37 @@ class GeminiService:
     def generate(self, prompt: str) -> str:
         if not self.configured():
             raise RuntimeError("Gemini API key is missing.")
-        response = self.client.models.generate_content(model=GEMINI_TEXT_MODEL, contents=prompt)
+        response = call_with_retry(
+            lambda: self.client.models.generate_content(model=GEMINI_TEXT_MODEL, contents=prompt),
+            "text_generation",
+        )
         return (getattr(response, "text", "") or "").strip()
 
     def transcribe(self, audio: bytes, mime_type: str, context: str) -> str:
         if not self.configured():
             raise RuntimeError("Gemini API key is missing.")
-        suffix = ".wav" if "wav" in mime_type else ".webm"
+        suffix = validate_audio(audio, mime_type)
         with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as temp:
             temp.write(audio)
             temp_path = Path(temp.name)
         uploaded = None
         try:
-            uploaded = self.client.files.upload(
-                file=str(temp_path),
-                config={"mime_type": mime_type},
+            uploaded = call_with_retry(
+                lambda: self.client.files.upload(
+                    file=str(temp_path),
+                    config={"mime_type": mime_type},
+                ),
+                "audio_upload",
             )
-            interaction = self.client.interactions.create(
-                model=GEMINI_AUDIO_MODEL,
-                input=[
-                    {"type": "text", "text": "Transcribe only the guest request. Return plain text, in the original language. " + context},
-                    {"type": "audio", "uri": uploaded.uri, "mime_type": uploaded.mime_type},
-                ],
+            interaction = call_with_retry(
+                lambda: self.client.interactions.create(
+                    model=GEMINI_AUDIO_MODEL,
+                    input=[
+                        {"type": "text", "text": "Transcribe only the guest request. Return plain text, in the original language. " + context},
+                        {"type": "audio", "uri": uploaded.uri, "mime_type": uploaded.mime_type},
+                    ],
+                ),
+                "audio_transcription",
             )
             return (interaction.output_text or "").strip()
         finally:
@@ -61,21 +71,24 @@ class GeminiService:
     def synthesize(self, text: str) -> bytes | None:
         if not self.configured():
             return None
-        interaction = self.client.interactions.create(
-            model=GEMINI_TTS_MODEL,
-            input=[{
-                "type": "user_input",
-                "content": [{
-                    "type": "text",
-                    "text": text,
-                    "annotations": [{
-                        "type": "speech_metadata",
-                        "style": "warm, welcoming, calm, and professional",
+        interaction = call_with_retry(
+            lambda: self.client.interactions.create(
+                model=GEMINI_TTS_MODEL,
+                input=[{
+                    "type": "user_input",
+                    "content": [{
+                        "type": "text",
+                        "text": text,
+                        "annotations": [{
+                            "type": "speech_metadata",
+                            "style": "warm, welcoming, calm, and professional",
+                        }],
                     }],
                 }],
-            }],
-            response_format={"type": "audio"},
-            generation_config={"speech_config": [{"voice": GEMINI_TTS_VOICE}]},
+                response_format={"type": "audio"},
+                generation_config={"speech_config": [{"voice": GEMINI_TTS_VOICE}]},
+            ),
+            "text_to_speech",
         )
         if getattr(interaction, "output_audio", None):
             data = getattr(interaction.output_audio, "data", None)
