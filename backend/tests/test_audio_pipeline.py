@@ -13,6 +13,23 @@ def valid_webm() -> bytes:
     return b"\x1aE\xdf\xa3" + bytes(96)
 
 
+def test_cors_allows_production_frontend_preflight():
+    with TestClient(main.app) as client:
+        response = client.options(
+            "/api/conversations/start",
+            headers={
+                "Origin": "https://voxora-ai-theta.vercel.app",
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "content-type",
+            },
+        )
+
+    assert response.status_code == 200
+    assert response.headers["access-control-allow-origin"] == (
+        "https://voxora-ai-theta.vercel.app"
+    )
+
+
 def test_transcribe_uploads_audio_uri_and_cleans_up_temp_file(monkeypatch):
     captured = {}
 
