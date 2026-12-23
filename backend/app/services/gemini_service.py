@@ -28,11 +28,12 @@ class GeminiService:
         return self.client is not None
 
     def generate(self, prompt: str) -> str:
-        if not self.configured():
+        client = self.client
+        if client is None:
             raise RuntimeError("Gemini API key is missing.")
 
         response = call_with_retry(
-            lambda: self.client.models.generate_content(
+            lambda: client.models.generate_content(
                 model=GEMINI_TEXT_MODEL,
                 contents=prompt,
                 config=types.GenerateContentConfig(
@@ -50,11 +51,12 @@ class GeminiService:
         return (getattr(response, "text", "") or "").strip()
 
     def generate_stream(self, prompt: str) -> Iterator[str]:
-        if not self.configured():
+        client = self.client
+        if client is None:
             raise RuntimeError("Gemini API key is missing.")
 
         stream = call_with_retry(
-            lambda: self.client.models.generate_content_stream(
+            lambda: client.models.generate_content_stream(
                 model=GEMINI_TEXT_MODEL,
                 contents=prompt,
                 config=types.GenerateContentConfig(
@@ -80,7 +82,8 @@ class GeminiService:
         mime_type: str,
         context: str,
     ) -> str:
-        if not self.configured():
+        client = self.client
+        if client is None:
             raise RuntimeError("Gemini API key is missing.")
 
         validate_audio(audio, mime_type)
@@ -88,7 +91,7 @@ class GeminiService:
         audio_data = base64.b64encode(audio).decode("utf-8")
 
         interaction = call_with_retry(
-            lambda: self.client.interactions.create(
+            lambda: client.interactions.create(
                 model=GEMINI_AUDIO_MODEL,
                 input=[
                     {
@@ -109,7 +112,7 @@ class GeminiService:
             "audio_transcription",
         )
 
-        transcript = (interaction.output_text or "").strip()
+        transcript = str(getattr(interaction, "output_text", "") or "").strip()
 
         if not transcript:
             raise RuntimeError("Gemini returned an empty transcript.")
@@ -117,11 +120,12 @@ class GeminiService:
         return transcript
 
     def synthesize(self, text: str) -> bytes | None:
-        if not self.configured():
+        client = self.client
+        if client is None:
             return None
 
         interaction = call_with_retry(
-            lambda: self.client.interactions.create(
+            lambda: client.interactions.create(
                 model=GEMINI_TTS_MODEL,
                 input=[
                     {
@@ -151,8 +155,9 @@ class GeminiService:
             "text_to_speech",
         )
 
-        if getattr(interaction, "output_audio", None):
-            data = getattr(interaction.output_audio, "data", None)
+        output_audio = getattr(interaction, "output_audio", None)
+        if output_audio is not None:
+            data = getattr(output_audio, "data", None)
             if data:
                 return base64.b64decode(data)
 
