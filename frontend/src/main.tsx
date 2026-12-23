@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
+import { microphoneErrorMessage, responseError } from "./audioErrors.js";
 import "./styles.css";
 
 type Message = { role: "assistant" | "user"; content: string };
@@ -20,6 +21,9 @@ function App() {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const requestRef = useRef<AbortController | null>(null);
   const turnRef = useRef(0);
+  const voiceBusyRef = useRef(false);
+  const textBusyRef = useRef(false);
+  const discardRecordingRef = useRef(false);
 
   useEffect(() => {
     fetch(`${API_URL}/api/conversations/start`, {
@@ -27,12 +31,26 @@ function App() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ language }),
     })
-      .then((r) => r.json())
-      .then((data) => setSessionId(data.session_id));
+      .then(async (response) => {
+        if (!response.ok) {
+          throw new Error(await responseError(response, "Could not start the conversation."));
+        }
+        return response.json();
+      })
+      .then((data) => setSessionId(data.session_id))
+      .catch(() => {
+        setStatus("error");
+        setMessages((old) => [...old, {
+          role: "assistant",
+          content: "Could not connect to the voice service. Check your connection and try again.",
+        }]);
+      });
   }, []);
 
   async function sendMessage(value: string) {
-    if (!value.trim() || !sessionId || status === "processing" || status === "generating") return;
+    if (!value.trim() || !sessionId || voiceBusyRef.current || textBusyRef.current ||
+      status === "processing" || status === "generating" || status === "listening") return;
+    textBusyRef.current = true;
     requestRef.current?.abort();
     const controller = new AbortController();
     requestRef.current = controller;
@@ -51,7 +69,9 @@ function App() {
         body: JSON.stringify({ session_id: sessionId, message: value.trim(), language }),
         signal: controller.signal,
       });
-      if (!response.ok) throw new Error("The receptionist could not process your request.");
+      if (!response.ok) {
+        throw new Error(await responseError(response, "The receptionist could not process your request."));
+      }
       if (!response.body) throw new Error("Streaming is unavailable.");
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
@@ -92,20 +112,24 @@ function App() {
         role: "assistant",
         content: error instanceof Error ? error.message : "An unexpected error occurred.",
       }]);
+    } finally {
+      textBusyRef.current = false;
     }
   }
 
   async function playResponse(responseText: string, turn: number) {
     setStatus("generating");
+    const controller = new AbortController();
+    requestRef.current = controller;
     try {
       const response = await fetch(`${API_URL}/api/speech/synthesize`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ text: responseText, language }),
+        signal: controller.signal,
       });
       if (!response.ok) {
-        setStatus("ready");
-        return;
+        throw new Error(await responseError(response, "Speech generation is temporarily unavailable."));
       }
       const data = await response.json();
       if (turn !== turnRef.current) return;
@@ -115,8 +139,17 @@ function App() {
       audio.onended = () => setStatus("ready");
       audio.onerror = () => setStatus("error");
       await audio.play();
-    } catch {
+    } catch (error) {
+      if (turn !== turnRef.current) return;
+      if (error instanceof DOMException && error.name === "AbortError") return;
+      const detail = error instanceof TypeError
+        ? "Could not reach the speech service."
+        : error instanceof Error ? error.message : "Speech generation failed.";
       setStatus("ready");
+      setMessages((old) => [...old, {
+        role: "assistant",
+        content: `I couldn't play the spoken reply. ${detail} The text response is still available above.`,
+      }]);
     }
   }
 
@@ -138,26 +171,66 @@ function App() {
       setStatus("processing");
       return;
     }
-    if (status === "processing" || status === "generating" || status === "speaking") return;
+    if (voiceBusyRef.current || textBusyRef.current ||
+      status === "processing" || status === "generating" || status === "speaking") return;
+    voiceBusyRef.current = true;
+    let stream: MediaStream | null = null;
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const recorder = new MediaRecorder(stream);
+      if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+        throw new Error("Microphone recording is not supported in this browser or connection.");
+      }
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const mimeType = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4"]
+        .find((candidate) => MediaRecorder.isTypeSupported(candidate));
+      const recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
       chunksRef.current = [];
       recorder.ondataavailable = (event) => {
         if (event.data.size) chunksRef.current.push(event.data);
       };
+      recorder.onerror = () => {
+        discardRecordingRef.current = true;
+        stream?.getTracks().forEach((track) => track.stop());
+        voiceBusyRef.current = false;
+        setRecording(false);
+        setStatus("error");
+        setMessages((old) => [...old, {
+          role: "assistant",
+          content: "The microphone recording failed. Please try again or use text input.",
+        }]);
+      };
       recorder.onstop = async () => {
         const turn = ++turnRef.current;
-        stream.getTracks().forEach((track) => track.stop());
-        const blob = new Blob(chunksRef.current, { type: recorder.mimeType || "audio/webm" });
+        stream?.getTracks().forEach((track) => track.stop());
+        if (discardRecordingRef.current) {
+          discardRecordingRef.current = false;
+          voiceBusyRef.current = false;
+          return;
+        }
+        const recordingType = recorder.mimeType ||
+          chunksRef.current.find((chunk) => chunk.type)?.type ||
+          "audio/webm";
+        const blob = new Blob(chunksRef.current, { type: recordingType });
+        const extension = recordingType.includes("mp4") ? "m4a"
+          : recordingType.includes("ogg") ? "ogg"
+            : recordingType.includes("mpeg") ? "mp3"
+              : recordingType.includes("wav") ? "wav"
+                : "webm";
         const form = new FormData();
         form.append("session_id", sessionId);
         form.append("language", language);
-        form.append("audio", blob, "guest-recording.webm");
+        form.append("audio", blob, `guest-recording.${extension}`);
+        const controller = new AbortController();
+        requestRef.current = controller;
         setStatus("processing");
         try {
-          const response = await fetch(`${API_URL}/api/conversations/audio`, { method: "POST", body: form });
-          if (!response.ok) throw new Error("The recording could not be transcribed.");
+          const response = await fetch(`${API_URL}/api/conversations/audio`, {
+            method: "POST",
+            body: form,
+            signal: controller.signal,
+          });
+          if (!response.ok) {
+            throw new Error(await responseError(response, "The voice assistant could not complete your request."));
+          }
           const data = await response.json();
           if (turn !== turnRef.current) return;
           setMessages((old) => [
@@ -167,29 +240,42 @@ function App() {
           ]);
           await playResponse(data.response, turn);
         } catch (error) {
+          if (error instanceof DOMException && error.name === "AbortError") return;
+          const detail = error instanceof TypeError
+            ? "Could not reach the voice service. Check your connection and try again."
+            : error instanceof Error ? error.message : "Audio processing failed.";
           setStatus("error");
           setMessages((old) => [...old, {
             role: "assistant",
-            content: error instanceof Error ? error.message : "Audio processing failed.",
+            content: detail,
           }]);
+        } finally {
+          voiceBusyRef.current = false;
         }
       };
       recorder.start();
       recorderRef.current = recorder;
       setRecording(true);
       setStatus("listening");
-    } catch {
+    } catch (error) {
+      stream?.getTracks().forEach((track) => track.stop());
+      voiceBusyRef.current = false;
       setStatus("error");
+      const message = microphoneErrorMessage(error);
       setMessages((old) => [...old, {
         role: "assistant",
-        content: "Microphone access is unavailable. Please use the text input instead.",
+        content: `${message} Please use the text input instead if needed.`,
       }]);
     }
   }
 
   function endConversation() {
     stopPlayback();
-    if (recording) recorderRef.current?.stop();
+    if (recording) {
+      discardRecordingRef.current = true;
+      recorderRef.current?.stop();
+      setRecording(false);
+    }
     setMessages([{ role: "assistant", content: "Thank you for visiting The Palm Grove Resort. We look forward to welcoming you." }]);
   }
 

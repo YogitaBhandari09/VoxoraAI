@@ -1,6 +1,9 @@
 
 import base64
+import logging
+import tempfile
 from collections.abc import Iterator
+from pathlib import Path
 
 from google.genai import types
 
@@ -86,38 +89,62 @@ class GeminiService:
         if client is None:
             raise RuntimeError("Gemini API key is missing.")
 
-        validate_audio(audio, mime_type)
+        suffix = validate_audio(audio, mime_type)
+        normalized_mime_type = mime_type.split(";", 1)[0].strip().lower()
+        uploaded_file = None
 
-        audio_data = base64.b64encode(audio).decode("utf-8")
+        with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as temp_file:
+            temp_file.write(audio)
+            temp_path = Path(temp_file.name)
 
-        interaction = call_with_retry(
-            lambda: client.interactions.create(
-                model=GEMINI_AUDIO_MODEL,
-                input=[
-                    {
-                        "type": "text",
-                        "text": (
-                            "Transcribe only the guest request. "
-                            "Return plain text, in the original language. "
-                            + context
-                        ),
-                    },
-                    {
-                        "type": "audio",
-                        "data": audio_data,
-                        "mime_type": mime_type,
-                    },
-                ],
-            ),
-            "audio_transcription",
-        )
+        try:
+            uploaded_file = client.files.upload(
+                file=str(temp_path),
+                config={"mime_type": normalized_mime_type},
+            )
+            interaction = call_with_retry(
+                lambda: client.interactions.create(
+                    model=GEMINI_AUDIO_MODEL,
+                    input=[
+                        {
+                            "type": "text",
+                            "text": (
+                                "Transcribe only the guest request. "
+                                "Return plain text, in the original language. "
+                                + context
+                            ),
+                        },
+                        {
+                            "type": "audio",
+                            "uri": uploaded_file.uri,
+                            "mime_type": uploaded_file.mime_type,
+                        },
+                    ],
+                    store=False,
+                ),
+                "audio_transcription",
+            )
 
-        transcript = str(getattr(interaction, "output_text", "") or "").strip()
-
-        if not transcript:
-            raise RuntimeError("Gemini returned an empty transcript.")
-
-        return transcript
+            transcript = str(getattr(interaction, "output_text", "") or "").strip()
+            if not transcript:
+                raise RuntimeError("Gemini returned an empty transcript.")
+            return transcript
+        finally:
+            temp_path.unlink(missing_ok=True)
+            if uploaded_file is not None:
+                uploaded_name = getattr(uploaded_file, "name", None)
+                if uploaded_name:
+                    try:
+                        client.files.delete(name=uploaded_name)
+                    except Exception as error:
+                        logging.getLogger(__name__).warning(
+                            "Gemini audio cleanup failed error_type=%s",
+                            type(error).__name__,
+                        )
+                else:
+                    logging.getLogger(__name__).warning(
+                        "Gemini audio cleanup skipped reason=missing_file_name"
+                    )
 
     def synthesize(self, text: str) -> bytes | None:
         client = self.client

@@ -27,12 +27,13 @@ from backend.app.schemas.schemas import (
 )
 from backend.app.agent.graph import build_graph
 from backend.app.services.gemini_service import GeminiService
-from backend.app.services.audio_validation import validate_audio
+from backend.app.services.audio_validation import MAX_AUDIO_BYTES, validate_audio
 from backend.app.services.reservation_service import seed_inventory
 from shared.gemini_runtime import gemini_error_category
 
 
 LOGGER = logging.getLogger("resortvoice.performance")
+gemini_service = GeminiService()
 
 
 @asynccontextmanager
@@ -203,7 +204,7 @@ async def stream_message(payload: MessageRequest):
             first_text = True
 
             try:
-                for text in GeminiService().generate_stream(prompt):
+                for text in gemini_service.generate_stream(prompt):
                     if first_text:
                         LOGGER.info(
                             "timing stage=time_to_first_streamed_text "
@@ -310,7 +311,22 @@ async def send_audio(
     turn_id = uuid.uuid4().hex
     upload_started = time.perf_counter()
 
-    content = await audio.read()
+    content_buffer = bytearray()
+    while len(content_buffer) <= MAX_AUDIO_BYTES:
+        remaining = MAX_AUDIO_BYTES + 1 - len(content_buffer)
+        chunk = await audio.read(min(64 * 1024, remaining))
+        if not chunk:
+            break
+        content_buffer.extend(chunk)
+    if len(content_buffer) > MAX_AUDIO_BYTES:
+        await audio.close()
+        raise HTTPException(
+            status_code=413,
+            detail="The recording exceeds the 8 MB size limit.",
+        )
+    await audio.close()
+    content = bytes(content_buffer)
+    mime_type = (audio.content_type or "").split(";", 1)[0].strip().lower()
 
     LOGGER.info(
         "timing stage=audio_upload turn_id=%s "
@@ -340,9 +356,9 @@ async def send_audio(
 
     try:
         transcript = await run_in_threadpool(
-            GeminiService().transcribe,
+            gemini_service.transcribe,
             content,
-            (audio.content_type or "audio/webm").split(";")[0],
+            mime_type,
             "Conversation language: " + language,
         )
 
@@ -563,7 +579,7 @@ async def synthesize_speech(payload: SpeechRequest):
 
     try:
         audio = await run_in_threadpool(
-            GeminiService().synthesize,
+            gemini_service.synthesize,
             payload.text,
         )
 

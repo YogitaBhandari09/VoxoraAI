@@ -21,6 +21,63 @@ def test_retry_policy_retries_transient_failures_with_bounded_attempts(monkeypat
     assert len(attempts) == 2
 
 
+def test_retry_policy_retries_503_then_succeeds(monkeypatch):
+    monkeypatch.setenv("GEMINI_MAX_ATTEMPTS", "2")
+    monkeypatch.setattr(gemini_runtime.time, "sleep", lambda _delay: None)
+    attempts = 0
+
+    def operation():
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise errors.ServerError(503, {"error": {"message": "unavailable"}})
+        return "transcribed"
+
+    assert gemini_runtime.call_with_retry(operation, "audio_transcription") == "transcribed"
+    assert attempts == 2
+
+
+def test_retry_policy_stops_after_bounded_503_attempts(monkeypatch):
+    monkeypatch.setenv("GEMINI_MAX_ATTEMPTS", "2")
+    monkeypatch.setattr(gemini_runtime.time, "sleep", lambda _delay: None)
+    attempts = 0
+
+    def operation():
+        nonlocal attempts
+        attempts += 1
+        raise errors.ServerError(503, {"error": {"message": "unavailable"}})
+
+    with pytest.raises(errors.ServerError):
+        gemini_runtime.call_with_retry(operation, "audio_transcription")
+    assert attempts == 2
+
+
+def test_retry_policy_respects_retry_after_beyond_budget(monkeypatch):
+    monkeypatch.setenv("GEMINI_MAX_ATTEMPTS", "2")
+    attempts = []
+    sleeps = []
+    response = httpx.Response(
+        503,
+        headers={"retry-after": "30"},
+        request=httpx.Request("POST", "https://example.test"),
+    )
+    error = errors.ServerError(
+        503,
+        {"error": {"message": "unavailable"}},
+        response=response,
+    )
+
+    def operation():
+        attempts.append(1)
+        raise error
+
+    monkeypatch.setattr(gemini_runtime.time, "sleep", sleeps.append)
+    with pytest.raises(errors.ServerError):
+        gemini_runtime.call_with_retry(operation, "audio_transcription")
+    assert len(attempts) == 1
+    assert sleeps == []
+
+
 def test_retry_policy_does_not_retry_non_transient_errors():
     attempts = []
 
@@ -67,3 +124,23 @@ def test_gemini_error_categories_are_distinct():
     quota_error = errors.ClientError(429, {"error": {"message": "quota exhausted"}})
     assert gemini_runtime.gemini_error_category(quota_error) == "quota"
     assert gemini_runtime.gemini_error_category(httpx.TimeoutException("deadline")) == "timeout"
+
+
+def test_retry_policy_retries_timeout_and_connection_errors(monkeypatch):
+    monkeypatch.setenv("GEMINI_MAX_ATTEMPTS", "2")
+    monkeypatch.setattr(gemini_runtime.time, "sleep", lambda _delay: None)
+    for transient_error in (
+        httpx.ReadTimeout("deadline"),
+        httpx.ConnectError("connection unavailable"),
+    ):
+        attempts = 0
+
+        def operation():
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise transient_error
+            return "ok"
+
+        assert gemini_runtime.call_with_retry(operation, "audio_transcription") == "ok"
+        assert attempts == 2

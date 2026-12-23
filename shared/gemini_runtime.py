@@ -39,14 +39,16 @@ def _status_code(error: Exception) -> int | None:
 
 
 def _retryable(error: Exception) -> bool:
-    if isinstance(error, (httpx.TimeoutException, httpx.TransportError, TimeoutError, ConnectionError)):
+    if isinstance(error, (httpx.TransportError, TimeoutError, ConnectionError)):
+        return True
+    if _is_timeout_error(error):
         return True
     if isinstance(error, errors.APIError):
         return _status_code(error) in RETRYABLE_STATUS_CODES
     return False
 
 
-def _retry_delay(error: Exception, attempt: int) -> float:
+def _retry_delay(error: Exception, attempt: int) -> float | None:
     response = getattr(error, "response", None)
     headers = getattr(response, "headers", None)
     retry_after = headers.get("retry-after") if headers is not None else None
@@ -54,13 +56,14 @@ def _retry_delay(error: Exception, attempt: int) -> float:
         try:
             parsed_seconds = float(retry_after)
             if parsed_seconds >= 0:
-                return min(parsed_seconds, 5.0)
+                return parsed_seconds if parsed_seconds <= 5.0 else None
         except ValueError:
             try:
                 retry_at = parsedate_to_datetime(retry_after)
                 if retry_at.tzinfo is None:
                     retry_at = retry_at.replace(tzinfo=timezone.utc)
-                return min(max((retry_at - datetime.now(timezone.utc)).total_seconds(), 0), 5.0)
+                delay = max((retry_at - datetime.now(timezone.utc)).total_seconds(), 0)
+                return delay if delay <= 5.0 else None
             except (TypeError, ValueError, OverflowError):
                 pass
     return min(0.5 * (2 ** (attempt - 1)), 2.0) + random.uniform(0, 0.2)
@@ -84,6 +87,16 @@ def call_with_retry(operation: Callable[[], T], operation_name: str) -> T:
                 )
                 raise
             delay = _retry_delay(error, attempt)
+            if delay is None:
+                LOGGER.warning(
+                    "Gemini retry skipped operation=%s attempt=%d "
+                    "category=%s status=%s reason=retry_after_exceeds_budget",
+                    operation_name,
+                    attempt,
+                    type(error).__name__,
+                    _status_code(error),
+                )
+                raise
             LOGGER.warning(
                 "Gemini retry operation=%s attempt=%d category=%s status=%s delay_seconds=%.2f",
                 operation_name,
