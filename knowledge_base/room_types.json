@@ -1,0 +1,6 @@
+{
+  "Deluxe Garden": {"capacity": 2, "inventory": 8, "price_per_night_inr": 6800, "description": "Garden-view room with king bed."},
+  "Premium Pool": {"capacity": 3, "inventory": 6, "price_per_night_inr": 9200, "description": "Pool-view room with private balcony."},
+  "Family Suite": {"capacity": 4, "inventory": 5, "price_per_night_inr": 12500, "description": "Spacious suite for families."},
+  "Royal Villa": {"capacity": 6, "inventory": 2, "price_per_night_inr": 22000, "description": "Private villa with a plunge pool."}
+}

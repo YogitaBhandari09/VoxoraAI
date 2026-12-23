@@ -4,3 +4,12 @@ python-dotenv>=1.0,<2
 pydantic>=2.10,<3
 pytest>=8.3,<9
 protobuf==5.29.5
+fastapi==0.162.5
+uvicorn==0.54.0
+sqlalchemy==2.0.59
+langgraph==1.2.25
+langchain==1.4.10
+langchain-google-genai==4.4.4
+chromadb==1.5.9
+python-multipart==0.0.32
+psycopg[binary]>=3.2,<4

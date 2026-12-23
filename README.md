@@ -1,5 +1,33 @@
 # ResortVoice AI
 
+## FastAPI + React implementation
+
+In addition to the preserved Streamlit demonstration, this repository now includes the production-oriented implementation requested:
+
+- FastAPI backend: `backend/app`
+- React + Vite frontend: `frontend`
+- LangGraph conversation workflow: `backend/app/agent`
+- SQLAlchemy reservation models: `backend/app/models`
+- Hotel knowledge base: `knowledge_base`
+- Rebuildable local RAG index scaffold: `backend/app/services/rag_service.py`
+- Docker configuration: `Dockerfile`
+
+Run the FastAPI backend:
+
+```powershell
+cd "D:\Projects(Major)\VoxoraAI"
+.\.venv\Scripts\python.exe -m uvicorn backend.app.main:app --reload --host 127.0.0.1 --port 8000
+```
+
+Run the React frontend in a second terminal:
+
+```powershell
+cd "D:\Projects(Major)\VoxoraAI\frontend"
+npm run dev
+```
+
+Open `http://localhost:5173`. Set `GEMINI_API_KEY` to enable Gemini text, audio transcription, and TTS. Without a key, deterministic FAQ and RAG fallback responses remain available.
+
 ResortVoice AI is a polished Streamlit demonstration of an AI hotel receptionist for the fictional **The Palm Grove Resort** in Jaipur, Rajasthan. It supports typed and recorded English, Hindi, and Hinglish requests, room enquiries, deterministic availability and pricing, booking-enquiry collection, Gemini TTS playback, SQLite persistence, and a demo admin dashboard.
 
 ## Problem statement
