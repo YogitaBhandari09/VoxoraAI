@@ -1,25 +1,28 @@
 import json
+import logging
 import re
 from datetime import date
 from pathlib import Path
-from typing import Any
 
 from langgraph.graph import END, StateGraph
 from sqlalchemy import select
 
-from backend.app.agent.prompts import RECEPTIONIST_PROMPT
 from backend.app.agent.state import GraphState
 from backend.app.database.db import SessionLocal
 from backend.app.models.models import ConversationSession
 from backend.app.services.gemini_service import GeminiService
 from backend.app.services.rag_service import GeminiEmbeddingProvider, HotelKnowledgeIndex
 from backend.app.services.reservation_service import create_reservation
+from shared.gemini_runtime import gemini_error_category
 from backend.app.core.config import (
     GEMINI_API_KEY,
     GEMINI_EMBEDDING_MODEL,
     RAG_TOP_K,
     RAG_USE_SEMANTIC,
 )
+
+
+LOGGER = logging.getLogger("resortvoice.graph")
 
 
 KNOWLEDGE_DIR = Path(__file__).resolve().parents[3] / "knowledge_base"
@@ -36,7 +39,6 @@ knowledge_index = HotelKnowledgeIndex(
 if KNOWLEDGE_DIR.exists():
     knowledge_index.ensure_index(rebuild=False)
 gemini = GeminiService()
-sessions: dict[str, dict[str, Any]] = {}
 
 
 def load_conversation(state: GraphState) -> GraphState:
@@ -60,18 +62,35 @@ def load_conversation(state: GraphState) -> GraphState:
 
 def classify_intent(state: GraphState) -> GraphState:
     text = state["message"].lower()
-    if re.search(r"^\s*(hi|hello|hey|namaste|नमस्ते)\s*[!.؟]*$", text, re.I):
+    guest_info = state.get("guest_information") or {}
+    has_booking_context = bool(
+        guest_info.get("check_in")
+        or guest_info.get("check_out")
+        or guest_info.get("room_category")
+    )
+    if re.search(r"^\s*(hi|hello|hey|namaste|नमस्ते)\s*[!.?।]*$", text, re.I):
         intent = "greeting"
-    elif re.search(r"\b(cancel|रद्द|cancell)\b", text, re.I):
+    elif re.search(r"\b(?:cancel|cancelled|cancell|रद्द)\b", text, re.I):
         intent = "cancel_reservation"
-    elif re.search(r"\b(modify|change|update|बदल)\b", text, re.I):
+    elif re.search(r"\b(?:modify|change|update|बदल)\b", text, re.I):
         intent = "modify_reservation"
-    elif re.search(r"\bconfirm|bOok|reserve|हाँ|yes|ठीक\b", text, re.I):
+    elif re.search(r"\b(?:confirm|reserve)\b", text, re.I) or (
+        has_booking_context and re.search(r"\b(?:yes|haan|हाँ|ठीक)\b", text, re.I)
+    ):
         intent = "create_reservation"
-    elif re.search(r"\bavailability|available|book|booking|room|rooms|reserve|कमरा|रूम|उपलब्ध\b", text, re.I):
-        intent = "availability"
-    elif re.search(r"\bhuman|staff|manager|complaint|शिकायत|मैनेजर\b", text, re.I):
+    elif re.search(r"\b(?:human|staff|manager|complaint|शिकायत|मैनेजर)\b", text, re.I):
         intent = "human_help"
+    elif re.search(
+        r"\b(?:availability|available|book|booking|kamra|कमरा|रूम|उपलब्ध)\b", text, re.I
+    ) or (
+        re.search(r"\b(?:room|rooms|suite|villa)\b", text, re.I)
+        and not re.search(
+            r"\b(?:breakfast|pool|wifi|wi-fi|parking|included|policy|rate|rates|price|prices|cost|check[- ]?in time|check[- ]?out time|pet|pets|smoking|amenities|restaurant|spa|gym)\b",
+            text,
+            re.I,
+        )
+    ):
+        intent = "availability"
     else:
         intent = "faq"
     state["current_intent"] = intent
@@ -172,7 +191,7 @@ def validate_reservation(state: GraphState) -> GraphState:
 def create_reservation_node(state: GraphState) -> GraphState:
     details = state["guest_information"]
     text = state["message"].lower()
-    if not re.search(r"\b(yes|confirm|proceed|sure|hãn|haan|ha|हाँ|जी)\b", text, re.I):
+    if not re.search(r"\b(?:yes|confirm|proceed|sure|hãn|haan|हाँ|जी)\b", text, re.I):
         state["booking_status"] = "awaiting_confirmation"
         return state
     if state["missing_information"]:
@@ -241,10 +260,14 @@ def generate_response(state: GraphState) -> GraphState:
         context = "\n\n".join(
             f"[Source: {item['source']}]\n{item['text']}" for item in state["retrieved_knowledge"]
         )
+        history_lines = "\n".join(
+            f"{'Guest' if item.get('role') == 'user' else 'Receptionist'}: {item.get('content', '')[:300]}"
+            for item in state["conversation_history"][-6:]
+        )
         prompt = (
             f"Language: {state.get('language', 'en')}\n"
             f"Retrieved knowledge:\n{context}\n"
-            f"Recent conversation:\n{json.dumps(state['conversation_history'][-6:], ensure_ascii=False)}\n"
+            f"Recent conversation:\n{history_lines}\n"
             f"Guest message: {state['message']}\n"
         )
         if state.get("stream_response"):
@@ -253,7 +276,11 @@ def generate_response(state: GraphState) -> GraphState:
         elif gemini.configured():
             try:
                 response = gemini.generate(prompt)
-            except Exception:
+            except Exception as error:
+                LOGGER.warning(
+                    "Gemini text generation failed category=%s",
+                    gemini_error_category(error),
+                )
                 response = "I am sorry, the online assistant is temporarily unavailable. Please try again or ask our front desk."
         else:
             response = state["retrieved_knowledge"][0]["text"] if state["retrieved_knowledge"] else (

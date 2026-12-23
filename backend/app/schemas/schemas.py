@@ -11,6 +11,7 @@ class MessageRequest(BaseModel):
     session_id: str
     message: str = Field(min_length=1, max_length=4000)
     language: Literal["en", "hi"] = "en"
+    voice_mode: bool = False
 
 
 class ReservationCreateRequest(BaseModel):

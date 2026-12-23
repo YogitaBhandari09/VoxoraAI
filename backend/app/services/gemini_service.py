@@ -1,6 +1,7 @@
 
 import base64
 import logging
+import os
 import tempfile
 from collections.abc import Iterator
 from pathlib import Path
@@ -13,6 +14,7 @@ from backend.app.core.config import (
     GEMINI_TEXT_MODEL,
     GEMINI_TTS_MODEL,
     GEMINI_TTS_VOICE,
+    INLINE_AUDIO_MAX_BYTES,
 )
 from backend.app.services.audio_validation import validate_audio
 from backend.app.agent.prompts import RECEPTIONIST_PROMPT
@@ -30,6 +32,20 @@ class GeminiService:
     def configured(self) -> bool:
         return self.client is not None
 
+    def _text_config(self) -> types.GenerateContentConfig:
+        kwargs: dict = {
+            "system_instruction": RECEPTIONIST_PROMPT,
+            "temperature": 0.3,
+            "top_p": 0.85,
+            "top_k": 40,
+            "max_output_tokens": 180,
+        }
+        # Only set thinking_budget=0 on models that support it; flash-lite models
+        # reject it with 400 INVALID_ARGUMENT and are already low-latency.
+        if "flash-lite" not in GEMINI_TEXT_MODEL.lower():
+            kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+        return types.GenerateContentConfig(**kwargs)
+
     def generate(self, prompt: str) -> str:
         client = self.client
         if client is None:
@@ -39,14 +55,7 @@ class GeminiService:
             lambda: client.models.generate_content(
                 model=GEMINI_TEXT_MODEL,
                 contents=prompt,
-                config=types.GenerateContentConfig(
-                    system_instruction=RECEPTIONIST_PROMPT,
-                    temperature=0.3,
-                    top_p=0.85,
-                    top_k=40,
-                    max_output_tokens=180,
-                    thinking_config=types.ThinkingConfig(thinking_budget=0),
-                ),
+                config=self._text_config(),
             ),
             "text_generation",
         )
@@ -62,14 +71,7 @@ class GeminiService:
             lambda: client.models.generate_content_stream(
                 model=GEMINI_TEXT_MODEL,
                 contents=prompt,
-                config=types.GenerateContentConfig(
-                    system_instruction=RECEPTIONIST_PROMPT,
-                    temperature=0.3,
-                    top_p=0.85,
-                    top_k=40,
-                    max_output_tokens=180,
-                    thinking_config=types.ThinkingConfig(thinking_budget=0),
-                ),
+                config=self._text_config(),
             ),
             "text_generation_stream",
         )
@@ -91,8 +93,46 @@ class GeminiService:
 
         suffix = validate_audio(audio, mime_type)
         normalized_mime_type = mime_type.split(";", 1)[0].strip().lower()
-        uploaded_file = None
 
+        if len(audio) <= INLINE_AUDIO_MAX_BYTES and hasattr(client, "models"):
+            prompt = (
+                "Transcribe only the guest request. "
+                "Return plain text, in the original language. "
+                + context
+            )
+            response = call_with_retry(
+                lambda: client.models.generate_content(
+                    model=GEMINI_AUDIO_MODEL,
+                    contents=[
+                        prompt,
+                        types.Part.from_bytes(data=audio, mime_type=normalized_mime_type),
+                    ],
+                    config=types.GenerateContentConfig(
+                        temperature=0.0,
+                        max_output_tokens=160,
+                    ),
+                ),
+                "audio_transcription",
+            )
+            transcript = str(getattr(response, "text", "") or "").strip()
+            if not transcript:
+                raise RuntimeError("Gemini returned an empty transcript.")
+            return transcript
+
+        return self._transcribe_via_upload(audio, normalized_mime_type, suffix, context)
+
+    def _transcribe_via_upload(
+        self,
+        audio: bytes,
+        normalized_mime_type: str,
+        suffix: str,
+        context: str,
+    ) -> str:
+        client = self.client
+        if client is None:
+            raise RuntimeError("Gemini API key is missing.")
+
+        uploaded_file = None
         with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as temp_file:
             temp_file.write(audio)
             temp_path = Path(temp_file.name)
@@ -151,6 +191,11 @@ class GeminiService:
         if client is None:
             return None
 
+        tts_timeout_seconds = max(
+            5.0,
+            int(os.getenv("GEMINI_TTS_TIMEOUT_MS", "25000")) / 1000.0,
+        )
+
         interaction = call_with_retry(
             lambda: client.interactions.create(
                 model=GEMINI_TTS_MODEL,
@@ -178,6 +223,7 @@ class GeminiService:
                 generation_config={
                     "speech_config": [{"voice": GEMINI_TTS_VOICE}]
                 },
+                timeout=tts_timeout_seconds,
             ),
             "text_to_speech",
         )

@@ -20,13 +20,47 @@ RETRYABLE_STATUS_CODES = {408, 500, 502, 503, 504}
 
 
 def create_gemini_client(api_key: str, api_version: str | None = None):
+    timeout_ms = int(os.getenv("GEMINI_REQUEST_TIMEOUT_MS", str(REQUEST_TIMEOUT_MS)))
     options = {
-        "timeout": int(os.getenv("GEMINI_REQUEST_TIMEOUT_MS", str(REQUEST_TIMEOUT_MS))),
+        "timeout": timeout_ms,
         "retry_options": types.HttpRetryOptions(attempts=1),
     }
     if api_version:
         options["api_version"] = api_version
-    return genai.Client(api_key=api_key, http_options=types.HttpOptions(**options))
+    client = genai.Client(api_key=api_key, http_options=types.HttpOptions(**options))
+    # Disable hidden retries on the Interactions sub-client so bounded retries
+    # are controlled exclusively by call_with_retry().
+    if hasattr(client, "interactions"):
+        sdk_cfg = getattr(client.interactions, "sdk_configuration", None)
+        retry_cfg = getattr(sdk_cfg, "retry_config", None) if sdk_cfg is not None else None
+        if retry_cfg is not None:
+            retry_cfg.max_retries = 0
+            retry_cfg.retry_connection_errors = False
+    return client
+
+
+def _diagnostic_metadata(error: Exception) -> dict[str, str | int | None]:
+    response = getattr(error, "response", None)
+    headers = getattr(response, "headers", None) if response is not None else None
+    retry_after = headers.get("retry-after") if headers is not None else None
+    request_id = None
+    if headers is not None:
+        request_id = (
+            headers.get("x-request-id")
+            or headers.get("x-goog-request-id")
+            or headers.get("grpc-metadata-x-request-id")
+        )
+    status = _status_code(error)
+    if status is None:
+        status_attr = getattr(error, "status_code", None)
+        if isinstance(status_attr, int):
+            status = status_attr
+    return {
+        "status": status,
+        "retry_after": retry_after,
+        "request_id": request_id,
+        "error_type": type(error).__name__,
+    }
 
 
 def _status_code(error: Exception) -> int | None:
@@ -75,32 +109,39 @@ def call_with_retry(operation: Callable[[], T], operation_name: str) -> T:
         try:
             return operation()
         except Exception as error:
+            meta = _diagnostic_metadata(error)
             if attempt >= attempts_limit or not _retryable(error):
                 LOGGER.error(
-                    "Gemini request failed operation=%s attempt=%d category=%s status=%s",
+                    "Gemini request failed operation=%s attempt=%d category=%s status=%s retry_after=%s request_id=%s",
                     operation_name,
                     attempt,
-                    type(error).__name__,
-                    _status_code(error),
+                    meta["error_type"],
+                    meta["status"],
+                    meta["retry_after"],
+                    meta["request_id"],
                 )
                 raise
             delay = _retry_delay(error, attempt)
             if delay is None:
                 LOGGER.warning(
                     "Gemini retry skipped operation=%s attempt=%d "
-                    "category=%s status=%s reason=retry_after_exceeds_budget",
+                    "category=%s status=%s retry_after=%s request_id=%s reason=retry_after_exceeds_budget",
                     operation_name,
                     attempt,
-                    type(error).__name__,
-                    _status_code(error),
+                    meta["error_type"],
+                    meta["status"],
+                    meta["retry_after"],
+                    meta["request_id"],
                 )
                 raise
             LOGGER.warning(
-                "Gemini retry operation=%s attempt=%d category=%s status=%s delay_seconds=%.2f",
+                "Gemini retry operation=%s attempt=%d category=%s status=%s retry_after=%s request_id=%s delay_seconds=%.2f",
                 operation_name,
                 attempt,
-                type(error).__name__,
-                _status_code(error),
+                meta["error_type"],
+                meta["status"],
+                meta["retry_after"],
+                meta["request_id"],
                 delay,
             )
             time.sleep(delay)
