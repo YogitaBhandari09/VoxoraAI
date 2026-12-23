@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { microphoneErrorMessage, responseError } from "../src/audioErrors.js";
+import {
+  microphoneErrorMessage,
+  playbackErrorDetails,
+  responseError,
+} from "../src/audioErrors.js";
 
 test("response error preserves backend transcription details", async () => {
   const response = new Response(
@@ -32,5 +36,25 @@ test("microphone errors identify denied permission and missing devices", () => {
   assert.match(
     microphoneErrorMessage(new DOMException("missing", "NotFoundError")),
     /no microphone was found/i,
+  );
+});
+
+test("autoplay restriction offers a user-gesture playback retry", () => {
+  assert.deepEqual(
+    playbackErrorDetails(new DOMException("blocked", "NotAllowedError")),
+    {
+      needsUserGesture: true,
+      message: "Automatic audio playback was blocked. Select Play spoken reply to try again.",
+    },
+  );
+});
+
+test("unsupported audio playback reports a useful error without offering retry", () => {
+  assert.deepEqual(
+    playbackErrorDetails(new DOMException("unsupported", "NotSupportedError")),
+    {
+      needsUserGesture: false,
+      message: "This browser cannot play the generated audio format.",
+    },
   );
 });

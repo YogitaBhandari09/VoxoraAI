@@ -23,3 +23,22 @@ export function microphoneErrorMessage(error) {
   if (error instanceof Error) return error.message;
   return "Microphone access is unavailable or recording could not start.";
 }
+
+export function playbackErrorDetails(error) {
+  if (error instanceof DOMException && error.name === "NotAllowedError") {
+    return {
+      needsUserGesture: true,
+      message: "Automatic audio playback was blocked. Select Play spoken reply to try again.",
+    };
+  }
+  if (error instanceof DOMException && error.name === "NotSupportedError") {
+    return {
+      needsUserGesture: false,
+      message: "This browser cannot play the generated audio format.",
+    };
+  }
+  return {
+    needsUserGesture: false,
+    message: "Audio playback failed. The text response is still available above.",
+  };
+}

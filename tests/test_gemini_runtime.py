@@ -37,6 +37,31 @@ def test_retry_policy_retries_503_then_succeeds(monkeypatch):
     assert attempts == 2
 
 
+def test_retry_policy_retries_non_sdk_internal_server_error(monkeypatch, caplog):
+    class InternalServerError(Exception):
+        def __init__(self, status_code):
+            self.code = status_code
+            super().__init__(f"InternalServerError status={status_code}")
+
+    monkeypatch.delenv("GEMINI_MAX_ATTEMPTS", raising=False)
+    monkeypatch.setattr(gemini_runtime.time, "sleep", lambda _delay: None)
+    attempts = 0
+
+    def operation():
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise InternalServerError(503)
+        return "transcribed"
+
+    assert gemini_runtime.call_with_retry(operation, "audio_transcription") == "transcribed"
+    assert attempts == 2
+    assert (
+        "Gemini retry operation=audio_transcription attempt=1 "
+        "category=InternalServerError status=503"
+    ) in caplog.text
+
+
 def test_retry_policy_stops_after_bounded_503_attempts(monkeypatch):
     monkeypatch.setenv("GEMINI_MAX_ATTEMPTS", "2")
     monkeypatch.setattr(gemini_runtime.time, "sleep", lambda _delay: None)

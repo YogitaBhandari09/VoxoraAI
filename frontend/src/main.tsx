@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { microphoneErrorMessage, responseError } from "./audioErrors.js";
+import { microphoneErrorMessage, playbackErrorDetails, responseError } from "./audioErrors.js";
+import { audioDataUrl, createAudioUploadForm } from "./audioPipeline.js";
 import "./styles.css";
 
 type Message = { role: "assistant" | "user"; content: string };
@@ -16,6 +17,8 @@ function App() {
   const [status, setStatus] = useState<Status>("ready");
   const [text, setText] = useState("");
   const [recording, setRecording] = useState(false);
+  const [voiceMode, setVoiceMode] = useState(true);
+  const [manualPlaybackRequired, setManualPlaybackRequired] = useState(false);
   const recorderRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<Blob[]>([]);
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -24,6 +27,7 @@ function App() {
   const voiceBusyRef = useRef(false);
   const textBusyRef = useRef(false);
   const discardRecordingRef = useRef(false);
+  const voiceModeRef = useRef(true);
 
   useEffect(() => {
     fetch(`${API_URL}/api/conversations/start`, {
@@ -49,9 +53,11 @@ function App() {
 
   async function sendMessage(value: string) {
     if (!value.trim() || !sessionId || voiceBusyRef.current || textBusyRef.current ||
-      status === "processing" || status === "generating" || status === "listening") return;
+      status === "processing" || status === "generating" || status === "listening" ||
+      status === "speaking") return;
     textBusyRef.current = true;
     requestRef.current?.abort();
+    setManualPlaybackRequired(false);
     const controller = new AbortController();
     requestRef.current = controller;
     const turn = ++turnRef.current;
@@ -77,6 +83,7 @@ function App() {
       const decoder = new TextDecoder();
       let buffer = "";
       let completed = false;
+      let responseText = "";
       while (!completed) {
         const { done, value: chunk } = await reader.read();
         if (done) break;
@@ -88,6 +95,7 @@ function App() {
           const event = JSON.parse(line);
           if (turn !== turnRef.current) continue;
           if (event.type === "text") {
+            responseText += event.text;
             setMessages((old) => {
               const next = [...old];
               for (let index = next.length - 1; index >= 0; index -= 1) {
@@ -100,11 +108,16 @@ function App() {
             });
           } else if (event.type === "done") {
             completed = true;
-            setStatus("ready");
           }
         }
       }
-      if (!completed && turn === turnRef.current) setStatus("ready");
+      if (turn === turnRef.current) {
+        if (completed && voiceModeRef.current && responseText.trim()) {
+          await playResponse(responseText.trim(), turn);
+        } else {
+          setStatus("ready");
+        }
+      }
     } catch (error) {
       if (error instanceof DOMException && error.name === "AbortError") return;
       setStatus("error");
@@ -119,8 +132,21 @@ function App() {
 
   async function playResponse(responseText: string, turn: number) {
     setStatus("generating");
+    setManualPlaybackRequired(false);
     const controller = new AbortController();
     requestRef.current = controller;
+    let playbackAttempted = false;
+    let playbackErrorReported = false;
+    const reportPlaybackFailure = (message: string, needsUserGesture = false) => {
+      if (playbackErrorReported || turn !== turnRef.current) return;
+      playbackErrorReported = true;
+      setManualPlaybackRequired(needsUserGesture);
+      setStatus(needsUserGesture ? "ready" : "error");
+      setMessages((old) => [...old, {
+        role: "assistant",
+        content: `${message} The text response is still available above.`,
+      }]);
+    };
     try {
       const response = await fetch(`${API_URL}/api/speech/synthesize`, {
         method: "POST",
@@ -133,22 +159,53 @@ function App() {
       }
       const data = await response.json();
       if (turn !== turnRef.current) return;
-      const audio = new Audio(`data:${data.mime_type || "audio/wav"};base64,${data.audio_base64}`);
+      const audio = new Audio(audioDataUrl(data));
       audioRef.current = audio;
-      audio.onplay = () => setStatus("speaking");
-      audio.onended = () => setStatus("ready");
-      audio.onerror = () => setStatus("error");
+      audio.onerror = () => reportPlaybackFailure(
+        "Audio playback failed.",
+      );
+      audio.onplay = () => {
+        if (turn !== turnRef.current) return;
+        setManualPlaybackRequired(false);
+        setStatus("speaking");
+      };
+      audio.onended = () => {
+        if (turn !== turnRef.current) return;
+        setManualPlaybackRequired(false);
+        setStatus("ready");
+      };
+      playbackAttempted = true;
       await audio.play();
     } catch (error) {
       if (turn !== turnRef.current) return;
       if (error instanceof DOMException && error.name === "AbortError") return;
-      const detail = error instanceof TypeError
-        ? "Could not reach the speech service."
-        : error instanceof Error ? error.message : "Speech generation failed.";
-      setStatus("ready");
+      if (playbackAttempted) {
+        const details = playbackErrorDetails(error);
+        reportPlaybackFailure(details.message, details.needsUserGesture);
+      } else {
+        const detail = error instanceof TypeError
+          ? "Could not reach the speech service."
+          : error instanceof Error ? error.message : "Speech generation failed.";
+        setStatus("ready");
+        setMessages((old) => [...old, {
+          role: "assistant",
+          content: `I couldn't generate the spoken reply. ${detail} The text response is still available above.`,
+        }]);
+      }
+    }
+  }
+
+  async function replayResponse() {
+    if (!audioRef.current) return;
+    try {
+      await audioRef.current.play();
+    } catch (error) {
+      const details = playbackErrorDetails(error);
+      setManualPlaybackRequired(details.needsUserGesture);
+      setStatus(details.needsUserGesture ? "ready" : "error");
       setMessages((old) => [...old, {
         role: "assistant",
-        content: `I couldn't play the spoken reply. ${detail} The text response is still available above.`,
+        content: `${details.message} The text response is still available above.`,
       }]);
     }
   }
@@ -160,8 +217,19 @@ function App() {
       audioRef.current.pause();
       audioRef.current.currentTime = 0;
     }
+    setManualPlaybackRequired(false);
     window.speechSynthesis?.cancel();
     setStatus("ready");
+  }
+
+  function toggleVoiceMode() {
+    const enabled = !voiceModeRef.current;
+    voiceModeRef.current = enabled;
+    setVoiceMode(enabled);
+    if (!enabled) {
+      setManualPlaybackRequired(false);
+      if (status === "generating" || status === "speaking") stopPlayback();
+    }
   }
 
   async function toggleRecording() {
@@ -173,6 +241,7 @@ function App() {
     }
     if (voiceBusyRef.current || textBusyRef.current ||
       status === "processing" || status === "generating" || status === "speaking") return;
+    setManualPlaybackRequired(false);
     voiceBusyRef.current = true;
     let stream: MediaStream | null = null;
     try {
@@ -206,19 +275,31 @@ function App() {
           voiceBusyRef.current = false;
           return;
         }
+        if (!sessionId) {
+          voiceBusyRef.current = false;
+          setStatus("error");
+          setMessages((old) => [...old, {
+            role: "assistant",
+            content: "The conversation is not connected yet. Please wait and try again.",
+          }]);
+          return;
+        }
         const recordingType = recorder.mimeType ||
           chunksRef.current.find((chunk) => chunk.type)?.type ||
           "audio/webm";
         const blob = new Blob(chunksRef.current, { type: recordingType });
-        const extension = recordingType.includes("mp4") ? "m4a"
-          : recordingType.includes("ogg") ? "ogg"
-            : recordingType.includes("mpeg") ? "mp3"
-              : recordingType.includes("wav") ? "wav"
-                : "webm";
-        const form = new FormData();
-        form.append("session_id", sessionId);
-        form.append("language", language);
-        form.append("audio", blob, `guest-recording.${extension}`);
+        let form: FormData;
+        try {
+          form = createAudioUploadForm(sessionId, language, blob, recordingType);
+        } catch (error) {
+          voiceBusyRef.current = false;
+          setStatus("error");
+          setMessages((old) => [...old, {
+            role: "assistant",
+            content: error instanceof Error ? error.message : "The recording could not be prepared for upload.",
+          }]);
+          return;
+        }
         const controller = new AbortController();
         requestRef.current = controller;
         setStatus("processing");
@@ -238,7 +319,8 @@ function App() {
             { role: "user", content: data.transcript },
             { role: "assistant", content: data.response },
           ]);
-          await playResponse(data.response, turn);
+          if (voiceModeRef.current) await playResponse(data.response, turn);
+          else setStatus("ready");
         } catch (error) {
           if (error instanceof DOMException && error.name === "AbortError") return;
           const detail = error instanceof TypeError
@@ -287,8 +369,18 @@ function App() {
           <h1>ResortVoice <em>AI</em></h1>
         </div>
         <div>
-          <button className="end-button" onClick={stopPlayback}>Stop audio</button>
-          <button className="end-button" onClick={endConversation}>End conversation</button>
+          <div className="brand-actions">
+            <button
+              className="end-button"
+              onClick={toggleVoiceMode}
+              aria-pressed={voiceMode}
+              aria-label={voiceMode ? "Turn voice responses off" : "Turn voice responses on"}
+            >
+              Voice {voiceMode ? "on" : "off"}
+            </button>
+            <button className="end-button" onClick={stopPlayback}>Stop audio</button>
+            <button className="end-button" onClick={endConversation}>End conversation</button>
+          </div>
         </div>
       </header>
 
@@ -314,6 +406,11 @@ function App() {
         </div>
 
         <form className="composer" onSubmit={(event) => { event.preventDefault(); sendMessage(text); }}>
+          {manualPlaybackRequired && (
+            <button type="button" className="play-audio" onClick={replayResponse}>
+              Play spoken reply
+            </button>
+          )}
           <button type="button" className={`mic ${recording ? "active" : ""}`} onClick={toggleRecording} aria-label="Toggle microphone">
             <span>●</span>
           </button>

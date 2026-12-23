@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 
 import httpx
 from google import genai
-from google.genai import errors, types
+from google.genai import types
 
 
 LOGGER = logging.getLogger(__name__)
@@ -43,9 +43,7 @@ def _retryable(error: Exception) -> bool:
         return True
     if _is_timeout_error(error):
         return True
-    if isinstance(error, errors.APIError):
-        return _status_code(error) in RETRYABLE_STATUS_CODES
-    return False
+    return _status_code(error) in RETRYABLE_STATUS_CODES
 
 
 def _retry_delay(error: Exception, attempt: int) -> float | None:

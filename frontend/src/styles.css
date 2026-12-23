@@ -9,6 +9,7 @@ body { margin: 0; min-height: 100vh; background: linear-gradient(135deg, #edf3ee
 .brand h1 { margin:4px 0 0; font-family:"Playfair Display", serif; font-size:38px; letter-spacing:-.03em; }
 .brand h1 em { color:#bd8c48; }
 .end-button { border:1px solid #c9d6ce; background:rgba(255,255,255,.7); color:#435d53; border-radius:999px; padding:10px 16px; cursor:pointer; }
+.brand-actions { display:flex; align-items:center; gap:8px; }
 .conversation { height: calc(100vh - 150px); min-height:560px; background:rgba(255,255,255,.88); border:1px solid rgba(25,79,64,.10); border-radius:24px; box-shadow:0 20px 60px rgba(24,55,47,.12); overflow:hidden; display:flex; flex-direction:column; }
 .conversation-header { height:58px; display:flex; align-items:center; justify-content:space-between; padding:0 24px; border-bottom:1px solid #edf1ee; }
 .status-dot { display:inline-block; width:8px; height:8px; border-radius:50%; background:#66a887; margin-right:8px; box-shadow:0 0 0 4px #edf7f1; }
@@ -30,12 +31,15 @@ body { margin: 0; min-height: 100vh; background: linear-gradient(135deg, #edf3ee
 .mic { width:48px; height:48px; border:0; border-radius:50%; background:#1e5948; color:white; cursor:pointer; }
 .mic.active { background:#a84236; animation:pulse 1s infinite; }
 .mic span { font-size:15px; }
+.play-audio { min-height:40px; border:1px solid #c9d6ce; border-radius:999px; background:#fff; color:#1e5948; padding:0 14px; cursor:pointer; }
 .send { height:48px; border:0; border-radius:999px; background:#c7a268; color:white; padding:0 18px; font-weight:600; cursor:pointer; }
 @keyframes pulse { 50% { box-shadow:0 0 0 8px rgba(168,66,54,.10); } }
 @media (max-width:700px) {
   .app-shell { width:100%; margin:0; }
   .brand { padding:14px 16px; }
   .brand h1 { font-size:28px; }
+  .brand-actions { flex-wrap:wrap; justify-content:flex-end; }
+  .end-button { padding:8px 10px; font-size:12px; }
   .conversation { height:calc(100vh - 92px); border-radius:0; border-left:0; border-right:0; }
   .messages { padding:20px 16px; }
   .message { max-width:88%; }

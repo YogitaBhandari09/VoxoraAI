@@ -1,0 +1,31 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { audioDataUrl, createAudioUploadForm } from "../src/audioPipeline.js";
+
+test("audio upload form includes the conversation, language, and recorded blob", () => {
+  const blob = new Blob(["recorded audio"], { type: "audio/webm;codecs=opus" });
+  const form = createAudioUploadForm("session-123", "hi", blob, blob.type);
+  const uploadedAudio = form.get("audio");
+
+  assert.equal(form.get("session_id"), "session-123");
+  assert.equal(form.get("language"), "hi");
+  assert.equal(uploadedAudio.name, "guest-recording.webm");
+  assert.equal(uploadedAudio.type, blob.type);
+  assert.equal(uploadedAudio.size, blob.size);
+});
+
+test("empty recording is rejected before upload", () => {
+  assert.throws(
+    () => createAudioUploadForm("session-123", "en", new Blob([]), "audio/webm"),
+    /No audio was captured/,
+  );
+});
+
+test("TTS response produces an audio data URL and rejects empty payloads", () => {
+  assert.equal(
+    audioDataUrl({ audio_base64: "YXVkaW8=", mime_type: "audio/wav" }),
+    "data:audio/wav;base64,YXVkaW8=",
+  );
+  assert.throws(() => audioDataUrl({ audio_base64: "" }), /empty audio response/i);
+});
