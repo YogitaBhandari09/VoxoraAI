@@ -3,6 +3,8 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from google.genai import types
+
 from config import GEMINI_API_KEY, GEMINI_AUDIO_MODEL, GEMINI_TEXT_MODEL
 from backend.app.services.audio_validation import validate_audio
 from services.performance import run_timed_stage
@@ -31,18 +33,21 @@ class GeminiService:
             raise RuntimeError("Gemini API key is missing.")
 
         def generate() -> str:
-            try:
-                interaction = call_with_retry(
-                    lambda: self.client.interactions.create(model=model, input=prompt),
-                    "text_generation",
-                )
-                return (interaction.output_text or "").strip()
-            except AttributeError:
-                response = call_with_retry(
-                    lambda: self.client.models.generate_content(model=model, contents=prompt),
-                    "text_generation",
-                )
-                return (getattr(response, "text", "") or "").strip()
+            response = call_with_retry(
+                lambda: self.client.models.generate_content(
+                    model=model,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        temperature=0.3,
+                        top_p=0.85,
+                        top_k=40,
+                        max_output_tokens=180,
+                        thinking_config=types.ThinkingConfig(thinking_budget=0),
+                    ),
+                ),
+                "text_generation",
+            )
+            return (getattr(response, "text", "") or "").strip()
 
         return run_timed_stage("text_generation", generate, turn_id, max_attempts=1)
 

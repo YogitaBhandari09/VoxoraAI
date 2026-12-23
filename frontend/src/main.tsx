@@ -18,6 +18,7 @@ function App() {
   const recorderRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<Blob[]>([]);
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const requestRef = useRef<AbortController | null>(null);
   const turnRef = useRef(0);
 
   useEffect(() => {
@@ -31,23 +32,61 @@ function App() {
   }, []);
 
   async function sendMessage(value: string) {
-    if (!value.trim() || !sessionId) return;
+    if (!value.trim() || !sessionId || status === "processing" || status === "generating") return;
+    requestRef.current?.abort();
+    const controller = new AbortController();
+    requestRef.current = controller;
     const turn = ++turnRef.current;
-    setMessages((old) => [...old, { role: "user", content: value.trim() }]);
+    setMessages((old) => [
+      ...old,
+      { role: "user", content: value.trim() },
+      { role: "assistant", content: "" },
+    ]);
     setStatus("processing");
     setText("");
     try {
-      const response = await fetch(`${API_URL}/api/conversations/message`, {
+      const response = await fetch(`${API_URL}/api/conversations/message/stream`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ session_id: sessionId, message: value.trim(), language }),
+        signal: controller.signal,
       });
       if (!response.ok) throw new Error("The receptionist could not process your request.");
-      const data = await response.json();
-      if (turn !== turnRef.current) return;
-      setMessages((old) => [...old, { role: "assistant", content: data.response }]);
-      await playResponse(data.response, turn);
+      if (!response.body) throw new Error("Streaming is unavailable.");
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let completed = false;
+      while (!completed) {
+        const { done, value: chunk } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(chunk, { stream: true });
+        const lines = buffer.split("\n");
+        buffer = lines.pop() || "";
+        for (const line of lines) {
+          if (!line.trim()) continue;
+          const event = JSON.parse(line);
+          if (turn !== turnRef.current) continue;
+          if (event.type === "text") {
+            setMessages((old) => {
+              const next = [...old];
+              for (let index = next.length - 1; index >= 0; index -= 1) {
+                if (next[index].role === "assistant") {
+                  next[index] = { role: "assistant", content: next[index].content + event.text };
+                  break;
+                }
+              }
+              return next;
+            });
+          } else if (event.type === "done") {
+            completed = true;
+            setStatus("ready");
+          }
+        }
+      }
+      if (!completed && turn === turnRef.current) setStatus("ready");
     } catch (error) {
+      if (error instanceof DOMException && error.name === "AbortError") return;
       setStatus("error");
       setMessages((old) => [...old, {
         role: "assistant",
@@ -83,6 +122,7 @@ function App() {
 
   function stopPlayback() {
     turnRef.current += 1;
+    requestRef.current?.abort();
     if (audioRef.current) {
       audioRef.current.pause();
       audioRef.current.currentTime = 0;
@@ -98,6 +138,7 @@ function App() {
       setStatus("processing");
       return;
     }
+    if (status === "processing" || status === "generating" || status === "speaking") return;
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       const recorder = new MediaRecorder(stream);
@@ -118,6 +159,7 @@ function App() {
           const response = await fetch(`${API_URL}/api/conversations/audio`, { method: "POST", body: form });
           if (!response.ok) throw new Error("The recording could not be transcribed.");
           const data = await response.json();
+          if (turn !== turnRef.current) return;
           setMessages((old) => [
             ...old,
             { role: "user", content: data.transcript },

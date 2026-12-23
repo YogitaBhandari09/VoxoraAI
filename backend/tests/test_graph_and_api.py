@@ -27,6 +27,17 @@ def test_graph_availability_collects_missing_details():
     assert "check_in" in result["missing_information"]
 
 
+def test_graph_greeting_does_not_retrieve_hotel_knowledge():
+    graph = build_graph()
+    result = graph.invoke({
+        "session_id": "graph-test-greeting",
+        "message": "Hello",
+        "language": "en",
+    })
+    assert result["current_intent"] == "greeting"
+    assert result.get("retrieved_knowledge", []) == []
+
+
 def test_health_and_conversation_api():
     with TestClient(app) as client:
         health = client.get("/api/health")

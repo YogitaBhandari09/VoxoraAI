@@ -14,7 +14,12 @@ from backend.app.models.models import ConversationSession
 from backend.app.services.gemini_service import GeminiService
 from backend.app.services.rag_service import GeminiEmbeddingProvider, HotelKnowledgeIndex
 from backend.app.services.reservation_service import create_reservation
-from backend.app.core.config import GEMINI_API_KEY, GEMINI_EMBEDDING_MODEL, RAG_USE_SEMANTIC
+from backend.app.core.config import (
+    GEMINI_API_KEY,
+    GEMINI_EMBEDDING_MODEL,
+    RAG_TOP_K,
+    RAG_USE_SEMANTIC,
+)
 
 
 KNOWLEDGE_DIR = Path(__file__).resolve().parents[3] / "knowledge_base"
@@ -55,7 +60,9 @@ def load_conversation(state: GraphState) -> GraphState:
 
 def classify_intent(state: GraphState) -> GraphState:
     text = state["message"].lower()
-    if re.search(r"\b(cancel|rद्द|cancell)\b", text, re.I):
+    if re.search(r"^\s*(hi|hello|hey|namaste|नमस्ते)\s*[!.؟]*$", text, re.I):
+        intent = "greeting"
+    elif re.search(r"\b(cancel|रद्द|cancell)\b", text, re.I):
         intent = "cancel_reservation"
     elif re.search(r"\b(modify|change|update|बदल)\b", text, re.I):
         intent = "modify_reservation"
@@ -105,7 +112,7 @@ def extract_guest_information(state: GraphState) -> GraphState:
 
 
 def retrieve_hotel_knowledge(state: GraphState) -> GraphState:
-    state["retrieved_knowledge"] = knowledge_index.retrieve(state["message"])
+    state["retrieved_knowledge"] = knowledge_index.retrieve(state["message"], limit=RAG_TOP_K)
     return state
 
 
@@ -196,7 +203,9 @@ def cancel_reservation(state: GraphState) -> GraphState:
 
 def generate_response(state: GraphState) -> GraphState:
     missing = state.get("missing_information", [])
-    if state["current_intent"] == "human_help":
+    if state["current_intent"] == "greeting":
+        response = "Hello! Welcome to The Palm Grove Resort. How may I help you today?"
+    elif state["current_intent"] == "human_help":
         response = "I am sorry. This request needs personal assistance. Please contact the resort front desk; I can help with routine questions meanwhile."
     elif state.get("booking_status") == "confirmed":
         booking = state["availability_results"][0]
@@ -233,12 +242,15 @@ def generate_response(state: GraphState) -> GraphState:
             f"[Source: {item['source']}]\n{item['text']}" for item in state["retrieved_knowledge"]
         )
         prompt = (
-            RECEPTIONIST_PROMPT
-            + f"\nRetrieved knowledge:\n{context}\n"
-            + f"\nConversation: {json.dumps(state['conversation_history'][-10:], ensure_ascii=False)}"
-            + f"\nGuest message: {state['message']}\n"
+            f"Language: {state.get('language', 'en')}\n"
+            f"Retrieved knowledge:\n{context}\n"
+            f"Recent conversation:\n{json.dumps(state['conversation_history'][-6:], ensure_ascii=False)}\n"
+            f"Guest message: {state['message']}\n"
         )
-        if gemini.configured():
+        if state.get("stream_response"):
+            state["gemini_prompt"] = prompt
+            response = ""
+        elif gemini.configured():
             try:
                 response = gemini.generate(prompt)
             except Exception:
@@ -248,9 +260,10 @@ def generate_response(state: GraphState) -> GraphState:
                 "I do not have that detail in the available hotel knowledge."
             )
     state["final_response"] = response
-    state["conversation_history"] = state["conversation_history"] + [
-        {"role": "assistant", "content": response}
-    ]
+    if not state.get("stream_response") or response:
+        state["conversation_history"] = state["conversation_history"] + [
+            {"role": "assistant", "content": response}
+        ]
     return state
 
 
@@ -268,7 +281,9 @@ def route_intent(state: GraphState) -> str:
         return "collect_missing_details"
     if intent == "availability":
         return "check_room_availability"
-    return "retrieve_hotel_knowledge"
+    if intent == "faq":
+        return "generate_response"
+    return "generate_response"
 
 
 def route_after_missing(state: GraphState) -> str:
@@ -276,6 +291,17 @@ def route_after_missing(state: GraphState) -> str:
         return "generate_response"
     if state["current_intent"] == "create_reservation":
         return "validate_reservation"
+    return "generate_response"
+
+
+def route_after_extract(state: GraphState) -> str:
+    intent = state["current_intent"]
+    if intent == "faq":
+        return "retrieve_hotel_knowledge"
+    if intent == "availability":
+        return "check_room_availability"
+    if intent == "create_reservation":
+        return "collect_missing_details"
     return "generate_response"
 
 
@@ -297,7 +323,16 @@ def build_graph():
     graph.set_entry_point("load_conversation")
     graph.add_edge("load_conversation", "classify_intent")
     graph.add_edge("classify_intent", "extract_guest_information")
-    graph.add_edge("extract_guest_information", "retrieve_hotel_knowledge")
+    graph.add_conditional_edges(
+        "extract_guest_information",
+        route_after_extract,
+        {
+            "retrieve_hotel_knowledge": "retrieve_hotel_knowledge",
+            "check_room_availability": "check_room_availability",
+            "collect_missing_details": "collect_missing_details",
+            "generate_response": "generate_response",
+        },
+    )
     graph.add_conditional_edges(
         "retrieve_hotel_knowledge",
         route_intent,
@@ -306,7 +341,7 @@ def build_graph():
             "collect_missing_details": "collect_missing_details",
             "modify_reservation": "modify_reservation",
             "cancel_reservation": "cancel_reservation",
-            "retrieve_hotel_knowledge": "generate_response",
+            "generate_response": "generate_response",
         },
     )
     graph.add_edge("check_room_availability", "collect_missing_details")

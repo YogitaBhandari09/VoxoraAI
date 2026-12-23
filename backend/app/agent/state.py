@@ -13,3 +13,5 @@ class GraphState(TypedDict, total=False):
     availability_results: list[dict[str, Any]]
     booking_status: str
     final_response: str
+    gemini_prompt: str
+    stream_response: bool

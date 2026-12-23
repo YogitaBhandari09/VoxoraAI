@@ -14,3 +14,4 @@ GEMINI_EMBEDDING_MODEL = os.getenv("GEMINI_EMBEDDING_MODEL", "gemini-embedding-0
 FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:5173")
 ENVIRONMENT = os.getenv("ENVIRONMENT", "development")
 RAG_USE_SEMANTIC = os.getenv("RAG_USE_SEMANTIC", "false").lower() == "true"
+RAG_TOP_K = max(1, min(int(os.getenv("RAG_TOP_K", "3")), 8))

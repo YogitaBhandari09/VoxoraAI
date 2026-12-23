@@ -49,6 +49,7 @@ class HotelKnowledgeIndex:
         self.documents: list[dict] = []
         self.collection = None
         self.semantic_retrieval_enabled = False
+        self._query_cache: dict[tuple[str, int], list[dict]] = {}
         if chromadb is not None and embedding_fn is not None:
             try:
                 client = chromadb.PersistentClient(path=str(persist_dir))
@@ -135,6 +136,11 @@ class HotelKnowledgeIndex:
         ]
 
     def retrieve(self, query: str, limit: int = 4) -> list[dict]:
+        cache_key = (query.strip().lower(), limit)
+        cached = self._query_cache.get(cache_key)
+        if cached is not None:
+            return [dict(item) for item in cached]
+        results: list[dict]
         if self.collection is not None and self.embedding_fn is not None and self.semantic_retrieval_enabled:
             try:
                 query_embeddings = self.embedding_fn([query])
@@ -144,16 +150,23 @@ class HotelKnowledgeIndex:
                 )
                 docs = result.get("documents", [[]])[0]
                 metas = result.get("metadatas", [[]])[0]
-                return [
+                results = [
                     {"text": doc, "source": meta.get("source", "unknown")}
                     for doc, meta in zip(docs, metas)
                 ]
             except Exception:
-                pass
-        query_terms = set(query.lower().split())
-        scored = []
-        for document in self.documents:
-            terms = set(document["text"].lower().split())
-            scored.append((len(query_terms & terms), document))
-        scored.sort(key=lambda item: item[0], reverse=True)
-        return [{"text": d["text"], "source": d["source"]} for _, d in scored[:limit]]
+                results = []
+        else:
+            results = []
+        if not results:
+            query_terms = set(query.lower().split())
+            scored = []
+            for document in self.documents:
+                terms = set(document["text"].lower().split())
+                scored.append((len(query_terms & terms), document))
+            scored.sort(key=lambda item: item[0], reverse=True)
+            results = [{"text": d["text"], "source": d["source"]} for _, d in scored[:limit]]
+        if len(self._query_cache) >= 128:
+            self._query_cache.pop(next(iter(self._query_cache)))
+        self._query_cache[cache_key] = [dict(item) for item in results]
+        return [dict(item) for item in results]
