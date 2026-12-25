@@ -187,6 +187,56 @@ def test_audio_endpoint_transcribes_then_generates_response(monkeypatch):
     assert seen["transcription"][1] == "audio/webm"
 
 
+def test_transcribe_maps_mp4_recording_to_supported_m4a_mime(monkeypatch):
+    captured = {}
+
+    class Models:
+        def generate_content(self, *, model, contents, config):
+            captured["part"] = contents[1]
+            return SimpleNamespace(text="Hello.")
+
+    service = GeminiService.__new__(GeminiService)
+    monkeypatch.setattr(
+        service,
+        "client",
+        SimpleNamespace(models=Models()),
+        raising=False,
+    )
+
+    mp4_audio = b"\x00\x00\x00\x18ftypmp42" + bytes(100)
+    assert service.transcribe(mp4_audio, "audio/mp4", "Language: en") == "Hello."
+    assert captured["part"].inline_data.mime_type == "audio/m4a"
+
+
+def test_synthesize_timeout_is_bounded_and_not_retried(monkeypatch):
+    from backend.app.services import gemini_service as service_module
+
+    monkeypatch.setenv("GEMINI_MAX_ATTEMPTS", "2")
+    calls = []
+
+    class APITimeoutError(Exception):
+        pass
+
+    class Interactions:
+        def create(self, **request):
+            calls.append(request)
+            raise APITimeoutError("timed out")
+
+    service = GeminiService.__new__(GeminiService)
+    monkeypatch.setattr(
+        service,
+        "client",
+        SimpleNamespace(interactions=Interactions()),
+        raising=False,
+    )
+
+    with pytest.raises(APITimeoutError):
+        service.synthesize("Welcome.")
+    assert len(calls) == 1
+    assert calls[0]["timeout"] >= 45.0
+    assert service_module.get_tts_timeout_seconds() >= 45.0
+
+
 def test_speech_endpoint_returns_mocked_tts_audio(monkeypatch):
     class Service:
         def synthesize(self, text):

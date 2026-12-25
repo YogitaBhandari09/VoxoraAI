@@ -33,7 +33,7 @@ from backend.app.schemas.schemas import (
     StartConversationRequest,
 )
 from backend.app.services.audio_validation import MAX_AUDIO_BYTES, validate_audio
-from backend.app.services.gemini_service import GeminiService
+from backend.app.services.gemini_service import GeminiService, get_tts_timeout_seconds
 from backend.app.services.rate_limiter import SlidingWindowRateLimiter
 from backend.app.services.reservation_service import seed_inventory
 from backend.app.services.sentence_splitter import SentenceBuffer
@@ -46,10 +46,7 @@ graph = build_graph()
 api_rate_limiter = SlidingWindowRateLimiter(RATE_LIMIT_PER_MINUTE, window_seconds=60.0)
 audio_rate_limiter = SlidingWindowRateLimiter(AUDIO_RATE_LIMIT_PER_MINUTE, window_seconds=60.0)
 TTS_MAX_WORKERS = max(1, min(int(os.getenv("TTS_MAX_WORKERS", "1")), 2))
-TTS_FUTURE_TIMEOUT_SECONDS = max(
-    5.0,
-    int(os.getenv("GEMINI_TTS_TIMEOUT_MS", "25000")) / 1000.0 + 5.0,
-)
+TTS_FUTURE_TIMEOUT_SECONDS = get_tts_timeout_seconds() + 5.0
 _tts_executor_lock = threading.Lock()
 _tts_executor: ThreadPoolExecutor | None = None
 
@@ -538,7 +535,12 @@ async def _transcribe_or_raise(
         )
     except Exception as error:
         category = gemini_error_category(error)
-        LOGGER.warning("Speech transcription failed turn_id=%s category=%s", turn_id, category)
+        LOGGER.warning(
+            "Speech transcription failed turn_id=%s category=%s error_type=%s",
+            turn_id,
+            category,
+            type(error).__name__,
+        )
         if category == "quota":
             raise HTTPException(
                 status_code=429,
@@ -758,7 +760,12 @@ async def synthesize_speech(payload: SpeechRequest):
         audio = await run_in_threadpool(gemini_service.synthesize, payload.text)
     except Exception as error:
         category = gemini_error_category(error)
-        LOGGER.warning("TTS generation failed turn_id=%s category=%s", turn_id, category)
+        LOGGER.warning(
+            "TTS generation failed turn_id=%s category=%s error_type=%s",
+            turn_id,
+            category,
+            type(error).__name__,
+        )
         if category == "quota":
             raise HTTPException(status_code=429, detail="Speech generation quota is exhausted.") from error
         if category == "authentication":

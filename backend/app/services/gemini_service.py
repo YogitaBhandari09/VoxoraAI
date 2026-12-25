@@ -21,6 +21,20 @@ from backend.app.agent.prompts import RECEPTIONIST_PROMPT
 from shared.gemini_runtime import call_with_retry, create_gemini_client
 
 
+DEFAULT_TTS_TIMEOUT_MS = 45_000
+MIN_TTS_TIMEOUT_SECONDS = 45.0
+GEMINI_AUDIO_MIME_TYPES = {
+    "audio/mp4": "audio/m4a",
+}
+
+
+def get_tts_timeout_seconds() -> float:
+    configured_ms = int(
+        os.getenv("GEMINI_TTS_TIMEOUT_MS", str(DEFAULT_TTS_TIMEOUT_MS))
+    )
+    return max(MIN_TTS_TIMEOUT_SECONDS, configured_ms / 1000.0)
+
+
 class GeminiService:
     def __init__(self):
         self.client = (
@@ -93,6 +107,9 @@ class GeminiService:
 
         suffix = validate_audio(audio, mime_type)
         normalized_mime_type = mime_type.split(";", 1)[0].strip().lower()
+        normalized_mime_type = GEMINI_AUDIO_MIME_TYPES.get(
+            normalized_mime_type, normalized_mime_type
+        )
 
         if len(audio) <= INLINE_AUDIO_MAX_BYTES and hasattr(client, "models"):
             prompt = (
@@ -191,10 +208,7 @@ class GeminiService:
         if client is None:
             return None
 
-        tts_timeout_seconds = max(
-            5.0,
-            int(os.getenv("GEMINI_TTS_TIMEOUT_MS", "25000")) / 1000.0,
-        )
+        tts_timeout_seconds = get_tts_timeout_seconds()
 
         interaction = call_with_retry(
             lambda: client.interactions.create(
@@ -226,6 +240,7 @@ class GeminiService:
                 timeout=tts_timeout_seconds,
             ),
             "text_to_speech",
+            retry_timeouts=False,
         )
 
         output_audio = getattr(interaction, "output_audio", None)

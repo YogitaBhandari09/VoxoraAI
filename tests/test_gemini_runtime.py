@@ -145,6 +145,41 @@ def test_client_timeout_and_sdk_retries_are_explicit(monkeypatch):
     assert captured["http_options"].api_version == "v1beta"
 
 
+def test_status_code_attribute_on_interactions_errors_is_classified_and_retried(monkeypatch):
+    class InteractionServerError(Exception):
+        def __init__(self, status_code):
+            self.status_code = status_code
+            self.headers = {"retry-after": "30"}
+            super().__init__("unavailable")
+
+    error = InteractionServerError(503)
+    assert gemini_runtime._status_code(error) == 503
+    assert gemini_runtime.gemini_error_category(error) == "temporary_outage"
+    assert gemini_runtime._diagnostic_metadata(error)["retry_after"] == "30"
+
+    quota_error = InteractionServerError(429)
+    assert gemini_runtime.gemini_error_category(quota_error) == "quota"
+
+
+def test_retry_timeouts_can_be_disabled_for_tts(monkeypatch):
+    monkeypatch.setenv("GEMINI_MAX_ATTEMPTS", "2")
+
+    class APITimeoutError(Exception):
+        pass
+
+    attempts = []
+
+    def operation():
+        attempts.append(1)
+        raise APITimeoutError("timed out")
+
+    with pytest.raises(APITimeoutError):
+        gemini_runtime.call_with_retry(
+            operation, "text_to_speech", retry_timeouts=False
+        )
+    assert len(attempts) == 1
+
+
 def test_gemini_error_categories_are_distinct():
     quota_error = errors.ClientError(429, {"error": {"message": "quota exhausted"}})
     assert gemini_runtime.gemini_error_category(quota_error) == "quota"

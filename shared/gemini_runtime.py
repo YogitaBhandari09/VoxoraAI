@@ -39,9 +39,19 @@ def create_gemini_client(api_key: str, api_version: str | None = None):
     return client
 
 
-def _diagnostic_metadata(error: Exception) -> dict[str, str | int | None]:
+def _error_headers(error: Exception):
     response = getattr(error, "response", None)
     headers = getattr(response, "headers", None) if response is not None else None
+    if headers is None:
+        headers = getattr(error, "headers", None)
+    if headers is None:
+        raw_response = getattr(error, "raw_response", None)
+        headers = getattr(raw_response, "headers", None) if raw_response is not None else None
+    return headers
+
+
+def _diagnostic_metadata(error: Exception) -> dict[str, str | int | None]:
+    headers = _error_headers(error)
     retry_after = headers.get("retry-after") if headers is not None else None
     request_id = None
     if headers is not None:
@@ -69,6 +79,9 @@ def _status_code(error: Exception) -> int | None:
         return code
     response = getattr(error, "response", None)
     status = getattr(response, "status_code", None)
+    if isinstance(status, int):
+        return status
+    status = getattr(error, "status_code", None)
     return status if isinstance(status, int) else None
 
 
@@ -81,8 +94,7 @@ def _retryable(error: Exception) -> bool:
 
 
 def _retry_delay(error: Exception, attempt: int) -> float | None:
-    response = getattr(error, "response", None)
-    headers = getattr(response, "headers", None)
+    headers = _error_headers(error)
     retry_after = headers.get("retry-after") if headers is not None else None
     if retry_after:
         try:
@@ -101,7 +113,12 @@ def _retry_delay(error: Exception, attempt: int) -> float | None:
     return min(0.5 * (2 ** (attempt - 1)), 2.0) + random.uniform(0, 0.2)
 
 
-def call_with_retry(operation: Callable[[], T], operation_name: str) -> T:
+def call_with_retry(
+    operation: Callable[[], T],
+    operation_name: str,
+    *,
+    retry_timeouts: bool = True,
+) -> T:
     attempts_limit = int(os.getenv("GEMINI_MAX_ATTEMPTS", str(MAX_ATTEMPTS)))
     if attempts_limit < 1 or attempts_limit > MAX_ATTEMPTS:
         raise ValueError(f"GEMINI_MAX_ATTEMPTS must be between 1 and {MAX_ATTEMPTS}.")
@@ -110,7 +127,8 @@ def call_with_retry(operation: Callable[[], T], operation_name: str) -> T:
             return operation()
         except Exception as error:
             meta = _diagnostic_metadata(error)
-            if attempt >= attempts_limit or not _retryable(error):
+            timeout_blocked = not retry_timeouts and _is_timeout_error(error)
+            if attempt >= attempts_limit or not _retryable(error) or timeout_blocked:
                 LOGGER.error(
                     "Gemini request failed operation=%s attempt=%d category=%s status=%s retry_after=%s request_id=%s",
                     operation_name,

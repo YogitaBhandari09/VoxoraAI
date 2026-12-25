@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { microphoneErrorMessage, playbackErrorDetails, responseError } from "./audioErrors.js";
-import { audioDataUrl, createAudioUploadForm } from "./audioPipeline.js";
+import { audioDataUrl, createAudioUploadForm, recordingToWavBlob } from "./audioPipeline.js";
 import "./styles.css";
 
 type Message = {
@@ -457,10 +457,11 @@ function App() {
           recorder.mimeType ||
           chunksRef.current.find((chunk) => chunk.type)?.type ||
           "audio/webm";
-        const blob = new Blob(chunksRef.current, { type: recordingType });
+        const rawBlob = new Blob(chunksRef.current, { type: recordingType });
         let form: FormData;
         try {
-          form = createAudioUploadForm(sessionId, language, blob, recordingType);
+          const wavBlob = await recordingToWavBlob(rawBlob);
+          form = createAudioUploadForm(sessionId, language, wavBlob, "audio/wav");
           form.append("voice_mode", String(voiceModeRef.current));
         } catch (error) {
           voiceBusyRef.current = false;
