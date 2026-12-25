@@ -2,7 +2,7 @@ import logging
 import os
 import random
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
 from typing import TypeVar
 from email.utils import parsedate_to_datetime
 from datetime import datetime, timezone
@@ -50,26 +50,49 @@ def _error_headers(error: Exception):
     return headers
 
 
+def _header_value(headers, *names: str) -> str | None:
+    if headers is None:
+        return None
+    for name in names:
+        try:
+            value = headers.get(name)
+        except Exception:
+            value = None
+        if value:
+            return str(value)
+    try:
+        lowered = {str(key).lower(): value for key, value in headers.items()}
+    except Exception:
+        return None
+    for name in names:
+        value = lowered.get(name.lower())
+        if value:
+            return str(value)
+    return None
+
+
 def _diagnostic_metadata(error: Exception) -> dict[str, str | int | None]:
     headers = _error_headers(error)
-    retry_after = headers.get("retry-after") if headers is not None else None
-    request_id = None
-    if headers is not None:
-        request_id = (
-            headers.get("x-request-id")
-            or headers.get("x-goog-request-id")
-            or headers.get("grpc-metadata-x-request-id")
-        )
+    retry_after = _header_value(headers, "retry-after")
+    request_id = _header_value(
+        headers,
+        "x-request-id",
+        "request-id",
+        "x-goog-request-id",
+        "grpc-metadata-x-request-id",
+        "x-cloud-trace-context",
+    )
+    if request_id is None:
+        attr_request_id = getattr(error, "request_id", None)
+        if isinstance(attr_request_id, str) and attr_request_id:
+            request_id = attr_request_id
     status = _status_code(error)
-    if status is None:
-        status_attr = getattr(error, "status_code", None)
-        if isinstance(status_attr, int):
-            status = status_attr
     return {
         "status": status,
         "retry_after": retry_after,
         "request_id": request_id,
         "error_type": type(error).__name__,
+        "category": gemini_error_category(error),
     }
 
 
@@ -95,7 +118,7 @@ def _retryable(error: Exception) -> bool:
 
 def _retry_delay(error: Exception, attempt: int) -> float | None:
     headers = _error_headers(error)
-    retry_after = headers.get("retry-after") if headers is not None else None
+    retry_after = _header_value(headers, "retry-after")
     if retry_after:
         try:
             parsed_seconds = float(retry_after)
@@ -113,57 +136,183 @@ def _retry_delay(error: Exception, attempt: int) -> float | None:
     return min(0.5 * (2 ** (attempt - 1)), 2.0) + random.uniform(0, 0.2)
 
 
+def _attempts_limit() -> int:
+    attempts_limit = int(os.getenv("GEMINI_MAX_ATTEMPTS", str(MAX_ATTEMPTS)))
+    if attempts_limit < 1 or attempts_limit > MAX_ATTEMPTS:
+        raise ValueError(f"GEMINI_MAX_ATTEMPTS must be between 1 and {MAX_ATTEMPTS}.")
+    return attempts_limit
+
+
+def _close_iterator(iterator) -> None:
+    close = getattr(iterator, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception:
+            pass
+
+
 def call_with_retry(
     operation: Callable[[], T],
     operation_name: str,
     *,
     retry_timeouts: bool = True,
 ) -> T:
-    attempts_limit = int(os.getenv("GEMINI_MAX_ATTEMPTS", str(MAX_ATTEMPTS)))
-    if attempts_limit < 1 or attempts_limit > MAX_ATTEMPTS:
-        raise ValueError(f"GEMINI_MAX_ATTEMPTS must be between 1 and {MAX_ATTEMPTS}.")
+    attempts_limit = _attempts_limit()
     for attempt in range(1, attempts_limit + 1):
+        started = time.perf_counter()
         try:
             return operation()
         except Exception as error:
+            elapsed_ms = round((time.perf_counter() - started) * 1000)
             meta = _diagnostic_metadata(error)
             timeout_blocked = not retry_timeouts and _is_timeout_error(error)
             if attempt >= attempts_limit or not _retryable(error) or timeout_blocked:
                 LOGGER.error(
-                    "Gemini request failed operation=%s attempt=%d category=%s status=%s retry_after=%s request_id=%s",
+                    "Gemini request failed operation=%s attempt=%d category=%s "
+                    "status=%s error_type=%s retry_after=%s request_id=%s elapsed_ms=%d",
                     operation_name,
                     attempt,
-                    meta["error_type"],
+                    meta["category"],
                     meta["status"],
+                    meta["error_type"],
                     meta["retry_after"],
                     meta["request_id"],
+                    elapsed_ms,
                 )
                 raise
             delay = _retry_delay(error, attempt)
             if delay is None:
                 LOGGER.warning(
                     "Gemini retry skipped operation=%s attempt=%d "
-                    "category=%s status=%s retry_after=%s request_id=%s reason=retry_after_exceeds_budget",
+                    "category=%s status=%s error_type=%s retry_after=%s request_id=%s "
+                    "elapsed_ms=%d reason=retry_after_exceeds_budget",
                     operation_name,
                     attempt,
-                    meta["error_type"],
+                    meta["category"],
                     meta["status"],
+                    meta["error_type"],
                     meta["retry_after"],
                     meta["request_id"],
+                    elapsed_ms,
                 )
                 raise
             LOGGER.warning(
-                "Gemini retry operation=%s attempt=%d category=%s status=%s retry_after=%s request_id=%s delay_seconds=%.2f",
+                "Gemini retry operation=%s attempt=%d category=%s status=%s "
+                "error_type=%s retry_after=%s request_id=%s elapsed_ms=%d delay_seconds=%.2f",
                 operation_name,
                 attempt,
-                meta["error_type"],
+                meta["category"],
                 meta["status"],
+                meta["error_type"],
                 meta["retry_after"],
                 meta["request_id"],
+                elapsed_ms,
                 delay,
             )
             time.sleep(delay)
     raise RuntimeError("Gemini request failed after bounded retries.")
+
+
+def call_stream_with_retry(
+    stream_factory: Callable[[], Iterable[T]],
+    operation_name: str,
+    *,
+    retry_timeouts: bool = True,
+) -> Iterator[T]:
+    """Iterate a streaming API, retrying only before the first item is emitted.
+
+    SDK streaming methods are lazy generators, so HTTP failures surface while
+    iterating, not when the generator object is created. Once an item has been
+    yielded we must never retry because the caller already received partial
+    output.
+    """
+    attempts_limit = _attempts_limit()
+    for attempt in range(1, attempts_limit + 1):
+        started = time.perf_counter()
+        iterator = None
+        emitted = False
+        try:
+            stream = stream_factory()
+            iterator = iter(stream)
+            while True:
+                try:
+                    item = next(iterator)
+                except StopIteration:
+                    return
+                emitted = True
+                yield item
+        except Exception as error:
+            elapsed_ms = round((time.perf_counter() - started) * 1000)
+            _close_iterator(iterator)
+            iterator = None
+            meta = _diagnostic_metadata(error)
+            timeout_blocked = not retry_timeouts and _is_timeout_error(error)
+            if emitted:
+                LOGGER.error(
+                    "Gemini stream failed operation=%s attempt=%d stage=after_first_token "
+                    "partial=true category=%s status=%s error_type=%s retry_after=%s "
+                    "request_id=%s elapsed_ms=%d",
+                    operation_name,
+                    attempt,
+                    meta["category"],
+                    meta["status"],
+                    meta["error_type"],
+                    meta["retry_after"],
+                    meta["request_id"],
+                    elapsed_ms,
+                )
+                raise
+            if attempt >= attempts_limit or not _retryable(error) or timeout_blocked:
+                LOGGER.error(
+                    "Gemini stream failed operation=%s attempt=%d stage=before_first_token "
+                    "partial=false category=%s status=%s error_type=%s retry_after=%s "
+                    "request_id=%s elapsed_ms=%d",
+                    operation_name,
+                    attempt,
+                    meta["category"],
+                    meta["status"],
+                    meta["error_type"],
+                    meta["retry_after"],
+                    meta["request_id"],
+                    elapsed_ms,
+                )
+                raise
+            delay = _retry_delay(error, attempt)
+            if delay is None:
+                LOGGER.warning(
+                    "Gemini stream retry skipped operation=%s attempt=%d "
+                    "stage=before_first_token partial=false category=%s status=%s "
+                    "error_type=%s retry_after=%s request_id=%s elapsed_ms=%d "
+                    "reason=retry_after_exceeds_budget",
+                    operation_name,
+                    attempt,
+                    meta["category"],
+                    meta["status"],
+                    meta["error_type"],
+                    meta["retry_after"],
+                    meta["request_id"],
+                    elapsed_ms,
+                )
+                raise
+            LOGGER.warning(
+                "Gemini stream retry operation=%s attempt=%d stage=before_first_token "
+                "partial=false category=%s status=%s error_type=%s retry_after=%s "
+                "request_id=%s elapsed_ms=%d delay_seconds=%.2f",
+                operation_name,
+                attempt,
+                meta["category"],
+                meta["status"],
+                meta["error_type"],
+                meta["retry_after"],
+                meta["request_id"],
+                elapsed_ms,
+                delay,
+            )
+            time.sleep(delay)
+        finally:
+            if iterator is not None:
+                _close_iterator(iterator)
 
 
 def _is_timeout_error(error: Exception) -> bool:
@@ -190,6 +339,11 @@ def _is_timeout_error(error: Exception) -> bool:
         )
 
     return False
+
+
+def gemini_error_metadata(error: Exception) -> dict[str, str | int | None]:
+    """Return safe diagnostic metadata for logs (no messages or payloads)."""
+    return _diagnostic_metadata(error)
 
 
 def gemini_error_category(error: Exception) -> str:

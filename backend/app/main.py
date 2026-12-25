@@ -37,7 +37,7 @@ from backend.app.services.gemini_service import GeminiService, get_tts_timeout_s
 from backend.app.services.rate_limiter import SlidingWindowRateLimiter
 from backend.app.services.reservation_service import seed_inventory
 from backend.app.services.sentence_splitter import SentenceBuffer
-from shared.gemini_runtime import gemini_error_category
+from shared.gemini_runtime import gemini_error_category, gemini_error_metadata
 
 
 LOGGER = logging.getLogger("resortvoice.performance")
@@ -247,6 +247,21 @@ def _drain_ready_audio(
                 "detail": "Speech generation timed out.",
             })
             continue
+        except Exception as error:
+            category = gemini_error_category(error)
+            LOGGER.warning(
+                "TTS chunk future failed index=%d category=%s error_type=%s",
+                idx,
+                category,
+                type(error).__name__,
+            )
+            yield _format_ndjson({
+                "type": "audio_error",
+                "index": idx,
+                "category": category,
+                "detail": "Speech generation is temporarily unavailable.",
+            })
+            continue
         if audio_bytes:
             if "first_audio_chunk_ms" not in timings:
                 timings["first_audio_chunk_ms"] = round((time.perf_counter() - turn_started) * 1000)
@@ -300,10 +315,21 @@ def _stream_turn_events(
     tts_index = 0
     tts_enabled = voice_mode and gemini_service.configured()
     tts_quota_flag = {"tripped": False}
+    stream_failed = False
+
+    def cancel_pending_tts() -> None:
+        while pending_tts:
+            _idx, _s, queued_future = pending_tts.pop(0)
+            queued_future.cancel()
 
     def queue_sentence(sentence: str):
         nonlocal tts_index
-        if not tts_enabled or tts_quota_flag["tripped"] or not sentence.strip():
+        if (
+            stream_failed
+            or not tts_enabled
+            or tts_quota_flag["tripped"]
+            or not sentence.strip()
+        ):
             return
         future = _get_tts_executor().submit(_safe_synthesize, sentence, turn_id, tts_index, tts_quota_flag)
         pending_tts.append((tts_index, sentence, future))
@@ -318,15 +344,14 @@ def _stream_turn_events(
         ):
             if '"category": "quota"' in event_line:
                 tts_quota_flag["tripped"] = True
-                while pending_tts:
-                    _idx, _s, queued_future = pending_tts.pop(0)
-                    queued_future.cancel()
+                cancel_pending_tts()
                 yield event_line
                 break
             yield event_line
 
     if prompt:
         first_text = True
+        stream_started = time.perf_counter()
         try:
             for text in gemini_service.generate_stream(prompt):
                 if first_text:
@@ -346,16 +371,43 @@ def _stream_turn_events(
                         queue_sentence(sentence)
                     yield from drain_audio(block=False)
         except Exception as error:
+            stream_failed = True
             category = gemini_error_category(error)
-            fallback = (
-                "I am sorry, the online assistant is temporarily "
-                "unavailable. Please try again or ask our front desk."
+            meta = gemini_error_metadata(error)
+            elapsed_ms = round((time.perf_counter() - stream_started) * 1000)
+            partial = bool(accumulated)
+            LOGGER.warning(
+                "Gemini stream failed turn_id=%s category=%s error_type=%s status=%s "
+                "retry_after=%s request_id=%s partial=%s duration_ms=%d",
+                turn_id,
+                category,
+                meta["error_type"],
+                meta["status"],
+                meta["retry_after"],
+                meta["request_id"],
+                str(partial).lower(),
+                elapsed_ms,
             )
-            LOGGER.warning("Gemini stream failed turn_id=%s category=%s", turn_id, category)
-            accumulated[:] = [fallback]
-            yield _format_ndjson({"type": "text", "text": fallback})
-            if tts_enabled:
-                queue_sentence(fallback)
+            cancel_pending_tts()
+            if partial:
+                detail = (
+                    "The assistant's response was interrupted. "
+                    "Please try again."
+                )
+            else:
+                detail = (
+                    "I am sorry, the online assistant is temporarily "
+                    "unavailable. Please try again or ask our front desk."
+                )
+                accumulated.append(detail)
+            # Never append fallback text after partial output: the user
+            # already sees the streamed prefix, so emit an error event only.
+            yield _format_ndjson({
+                "type": "error",
+                "category": category,
+                "detail": detail,
+                "recoverable": True,
+            })
     else:
         final_response = result.get("final_response", "")
         if final_response:
@@ -366,7 +418,7 @@ def _stream_turn_events(
                 for sentence in sentence_buffer.push(final_response):
                     queue_sentence(sentence)
 
-    if tts_enabled:
+    if tts_enabled and not stream_failed:
         tail = sentence_buffer.flush()
         if tail:
             queue_sentence(tail)
@@ -382,7 +434,7 @@ def _stream_turn_events(
 
     timings["text_complete_ms"] = round((time.perf_counter() - turn_started) * 1000)
 
-    if tts_enabled and pending_tts:
+    if tts_enabled and pending_tts and not stream_failed:
         yield from drain_audio(block=True)
 
     timings["total_ms"] = round((time.perf_counter() - turn_started) * 1000)

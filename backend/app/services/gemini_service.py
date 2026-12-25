@@ -19,7 +19,11 @@ from backend.app.core.config import (
 )
 from backend.app.services.audio_validation import validate_audio
 from backend.app.agent.prompts import RECEPTIONIST_PROMPT
-from shared.gemini_runtime import call_with_retry, create_gemini_client
+from shared.gemini_runtime import (
+    call_stream_with_retry,
+    call_with_retry,
+    create_gemini_client,
+)
 
 
 LOGGER = logging.getLogger(__name__)
@@ -177,20 +181,30 @@ class GeminiService:
         if client is None:
             raise RuntimeError("Gemini API key is missing.")
 
-        stream = call_with_retry(
-            lambda: client.models.generate_content_stream(
+        def open_stream() -> Iterator[str]:
+            sdk_stream = client.models.generate_content_stream(
                 model=GEMINI_TEXT_MODEL,
                 contents=prompt,
                 config=self._text_config(),
-            ),
+            )
+            try:
+                for chunk in sdk_stream:
+                    text = getattr(chunk, "text", "") or ""
+                    if text:
+                        yield text
+            finally:
+                close = getattr(sdk_stream, "close", None)
+                if callable(close):
+                    try:
+                        close()
+                    except Exception:
+                        pass
+
+        yield from call_stream_with_retry(
+            open_stream,
             "text_generation_stream",
+            retry_timeouts=False,
         )
-
-        for chunk in stream:
-            text = getattr(chunk, "text", "") or ""
-
-            if text:
-                yield text
 
     def transcribe(
         self,

@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { microphoneErrorMessage, playbackErrorDetails, responseError } from "./audioErrors.js";
 import { audioDataUrl, createAudioUploadForm, recordingToWavBlob } from "./audioPipeline.js";
+import { isComposerBusy, runStreamedTurn, statusAfterStream, streamErrorMessage } from "./streaming.js";
 import "./styles.css";
 
 type Message = {
@@ -223,24 +224,18 @@ function App() {
     [playNextInQueue],
   );
 
-  async function consumeNdjsonStream(
-    response: Response,
+  function createStreamEventHandlers(
     turn: number,
     options: {
       onTranscript?: (transcript: string) => void;
       streamDoneRef: { current: boolean };
     },
   ) {
-    if (!response.body) throw new Error("Streaming is unavailable.");
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
-    let completed = false;
     let firstText = true;
     let assistantMessageCreated = false;
 
     const appendAssistantText = (delta: string) => {
-      if (!delta) return;
+      if (!delta || turn !== turnRef.current) return;
       if (firstText && turnStopTimeRef.current !== null) {
         firstText = false;
         console.debug(
@@ -263,43 +258,51 @@ function App() {
       });
     };
 
-    while (!completed) {
-      const { done, value: chunk } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(chunk, { stream: true });
-      const lines = buffer.split("\n");
-      buffer = lines.pop() || "";
-
-      for (const line of lines) {
-        if (!line.trim() || turn !== turnRef.current) continue;
-        const event = JSON.parse(line);
-        if (event.type === "transcript" && options.onTranscript) {
-          options.onTranscript(event.transcript);
-          setStatus("thinking");
-          if (turnStopTimeRef.current !== null) {
-            console.debug(
-              `[ResortVoice] time_to_transcript_ms=${Math.round(performance.now() - turnStopTimeRef.current)}`,
-            );
-          }
-        } else if (event.type === "text") {
-          appendAssistantText(event.text);
-        } else if (event.type === "audio") {
-          enqueueAudio(event, turn, options.streamDoneRef);
-        } else if (event.type === "audio_error") {
-          console.debug("[ResortVoice] audio chunk error", event.category);
-        } else if (event.type === "done") {
-          completed = true;
-          options.streamDoneRef.current = true;
-          if (event.timings_ms) {
-            console.debug("[ResortVoice] server_timings_ms", event.timings_ms);
-          }
+    const onEvent = (event: any) => {
+      if (!event || typeof event !== "object" || turn !== turnRef.current) return;
+      if (event.type === "transcript" && options.onTranscript) {
+        options.onTranscript(String(event.transcript || ""));
+        setStatus("thinking");
+        if (turnStopTimeRef.current !== null) {
+          console.debug(
+            `[ResortVoice] time_to_transcript_ms=${Math.round(performance.now() - turnStopTimeRef.current)}`,
+          );
+        }
+      } else if (event.type === "text") {
+        appendAssistantText(String(event.text || ""));
+      } else if (event.type === "audio") {
+        enqueueAudio(event, turn, options.streamDoneRef);
+      } else if (event.type === "audio_error") {
+        console.debug("[ResortVoice] audio chunk error", event.category);
+      } else if (event.type === "done") {
+        options.streamDoneRef.current = true;
+        if (event.timings_ms) {
+          console.debug("[ResortVoice] server_timings_ms", event.timings_ms);
         }
       }
-    }
-    options.streamDoneRef.current = true;
-    if (turn === turnRef.current && !isPlayingQueueRef.current && audioQueueRef.current.length === 0) {
-      setStatus("ready");
-    }
+    };
+
+    const onErrorEvent = (event: any) => {
+      if (turn !== turnRef.current) return;
+      const detail =
+        (typeof event?.detail === "string" && event.detail.trim()) ||
+        (typeof event?.message === "string" && event.message.trim()) ||
+        "The assistant is temporarily unavailable. Please try again.";
+      setMessages((old) => [
+        ...old,
+        { role: "assistant", isError: true, content: detail },
+      ]);
+    };
+
+    const onError = (error: unknown) => {
+      if (turn !== turnRef.current) return;
+      setMessages((old) => [
+        ...old,
+        { role: "assistant", isError: true, content: streamErrorMessage(error) },
+      ]);
+    };
+
+    return { onEvent, onErrorEvent, onError };
   }
 
   async function sendMessage(value: string) {
@@ -322,40 +325,52 @@ function App() {
     const turn = ++turnRef.current;
     turnStopTimeRef.current = performance.now();
     const streamDoneRef = { current: false };
+    const handlers = createStreamEventHandlers(turn, { streamDoneRef });
+    let streamFailed = false;
 
     setMessages((old) => [...old, { role: "user", content: trimmed }]);
     setStatus("thinking");
     setText("");
 
     try {
-      const response = await fetch(`${API_URL}/api/conversations/message/stream`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          session_id: sessionId,
-          message: trimmed,
-          language,
-          voice_mode: voiceModeRef.current,
-        }),
-        signal: controller.signal,
-      });
-      if (!response.ok) {
-        throw new Error(await responseError(response, "The receptionist could not process your request."));
-      }
-      await consumeNdjsonStream(response, turn, { streamDoneRef });
-    } catch (error) {
-      if (error instanceof DOMException && error.name === "AbortError") return;
-      setStatus("error");
-      setMessages((old) => [
-        ...old,
-        {
-          role: "assistant",
-          isError: true,
-          content: error instanceof Error ? error.message : "An unexpected error occurred.",
+      const outcome = await runStreamedTurn({
+        perform: async (signal) => {
+          const response = await fetch(`${API_URL}/api/conversations/message/stream`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              session_id: sessionId,
+              message: trimmed,
+              language,
+              voice_mode: voiceModeRef.current,
+            }),
+            signal,
+          });
+          if (!response.ok) {
+            throw new Error(
+              await responseError(response, "The receptionist could not process your request."),
+            );
+          }
+          return response;
         },
-      ]);
+        onEvent: handlers.onEvent,
+        onErrorEvent: handlers.onErrorEvent,
+        onError: handlers.onError,
+        signal: controller.signal,
+        isActive: () => turn === turnRef.current,
+      });
+      streamFailed = !outcome.ok && !outcome.aborted;
     } finally {
-      textBusyRef.current = false;
+      if (requestRef.current === controller) {
+        requestRef.current = null;
+        textBusyRef.current = false;
+        const nextStatus = statusAfterStream({
+          turnActive: turn === turnRef.current,
+          failed: streamFailed,
+          playingAudio: isPlayingQueueRef.current,
+        });
+        if (nextStatus) setStatus(nextStatus);
+      }
     }
   }
 
@@ -375,6 +390,9 @@ function App() {
   function stopPlayback() {
     turnRef.current += 1;
     requestRef.current?.abort();
+    requestRef.current = null;
+    textBusyRef.current = false;
+    voiceBusyRef.current = false;
     stopAudioQueue();
     setStatus("ready");
   }
@@ -464,48 +482,70 @@ function App() {
           form = createAudioUploadForm(sessionId, language, wavBlob, "audio/wav");
           form.append("voice_mode", String(voiceModeRef.current));
         } catch (error) {
+          if (turn === turnRef.current) {
+            voiceBusyRef.current = false;
+            setStatus("error");
+            setMessages((old) => [
+              ...old,
+              {
+                role: "assistant",
+                isError: true,
+                content: error instanceof Error ? error.message : "The recording could not be prepared for upload.",
+              },
+            ]);
+          }
+          return;
+        }
+        if (turn !== turnRef.current) {
           voiceBusyRef.current = false;
-          setStatus("error");
-          setMessages((old) => [
-            ...old,
-            {
-              role: "assistant",
-              isError: true,
-              content: error instanceof Error ? error.message : "The recording could not be prepared for upload.",
-            },
-          ]);
           return;
         }
         const controller = new AbortController();
         requestRef.current = controller;
         setStatus("processing");
+        const handlers = createStreamEventHandlers(turn, {
+          streamDoneRef,
+          onTranscript: (transcript) => {
+            setMessages((old) => [...old, { role: "user", content: transcript }]);
+          },
+        });
+        let streamFailed = false;
         try {
-          const response = await fetch(`${API_URL}/api/conversations/audio/stream`, {
-            method: "POST",
-            body: form,
-            signal: controller.signal,
-          });
-          if (!response.ok) {
-            throw new Error(await responseError(response, "The voice assistant could not complete your request."));
-          }
-          await consumeNdjsonStream(response, turn, {
-            streamDoneRef,
-            onTranscript: (transcript) => {
-              setMessages((old) => [...old, { role: "user", content: transcript }]);
+          const outcome = await runStreamedTurn({
+            perform: async (signal) => {
+              const response = await fetch(`${API_URL}/api/conversations/audio/stream`, {
+                method: "POST",
+                body: form,
+                signal,
+              });
+              if (!response.ok) {
+                throw new Error(
+                  await responseError(
+                    response,
+                    "The voice assistant could not complete your request.",
+                  ),
+                );
+              }
+              return response;
             },
+            onEvent: handlers.onEvent,
+            onErrorEvent: handlers.onErrorEvent,
+            onError: handlers.onError,
+            signal: controller.signal,
+            isActive: () => turn === turnRef.current,
           });
-        } catch (error) {
-          if (error instanceof DOMException && error.name === "AbortError") return;
-          const detail = error instanceof TypeError
-            ? "Could not reach the voice service. Check your connection and try again."
-            : error instanceof Error ? error.message : "Audio processing failed.";
-          setStatus("error");
-          setMessages((old) => [
-            ...old,
-            { role: "assistant", isError: true, content: detail },
-          ]);
+          streamFailed = !outcome.ok && !outcome.aborted;
         } finally {
-          voiceBusyRef.current = false;
+          if (requestRef.current === controller) {
+            requestRef.current = null;
+            voiceBusyRef.current = false;
+            const nextStatus = statusAfterStream({
+              turnActive: turn === turnRef.current,
+              failed: streamFailed,
+              playingAudio: isPlayingQueueRef.current,
+            });
+            if (nextStatus) setStatus(nextStatus);
+          }
         }
       };
       recorder.start();
@@ -541,11 +581,7 @@ function App() {
     startSession(language, true);
   }
 
-  const isBusy =
-    status === "connecting" ||
-    status === "processing" ||
-    status === "thinking" ||
-    status === "generating";
+  const isBusy = isComposerBusy(status);
 
   return (
     <main className="app-shell">

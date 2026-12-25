@@ -56,10 +56,11 @@ def test_retry_policy_retries_non_sdk_internal_server_error(monkeypatch, caplog)
 
     assert gemini_runtime.call_with_retry(operation, "audio_transcription") == "transcribed"
     assert attempts == 2
-    assert (
-        "Gemini retry operation=audio_transcription attempt=1 "
-        "category=InternalServerError status=503"
-    ) in caplog.text
+    assert "Gemini retry operation=audio_transcription attempt=1" in caplog.text
+    assert "category=temporary_outage" in caplog.text
+    assert "status=503" in caplog.text
+    assert "error_type=InternalServerError" in caplog.text
+    assert "elapsed_ms=" in caplog.text
 
 
 def test_retry_policy_stops_after_bounded_503_attempts(monkeypatch):
@@ -190,6 +191,74 @@ def test_gemini_error_categories_are_distinct():
 def test_empty_transcript_runtime_error_is_provider_error_category():
     err = RuntimeError("Gemini returned an empty transcript from inline audio transcription (finish_reasons=['STOP'], block_reason=none).")
     assert gemini_runtime.gemini_error_category(err) == "provider_error"
+
+
+def test_call_stream_with_retry_retries_before_first_chunk_and_closes_stream(
+    monkeypatch, caplog
+):
+    monkeypatch.setenv("GEMINI_MAX_ATTEMPTS", "2")
+    monkeypatch.setattr(gemini_runtime.time, "sleep", lambda _delay: None)
+    closed = []
+    attempts = 0
+
+    def factory():
+        nonlocal attempts
+        attempts += 1
+        attempt = attempts
+
+        def stream():
+            try:
+                if attempt == 1:
+                    response = httpx.Response(
+                        503,
+                        headers={"x-request-id": "stream-req", "retry-after": "1"},
+                        request=httpx.Request("POST", "https://example.test"),
+                    )
+                    raise errors.ServerError(
+                        503,
+                        {"error": {"message": "unavailable"}},
+                        response=response,
+                    )
+                yield "ok"
+            finally:
+                closed.append(attempt)
+
+        return stream()
+
+    with caplog.at_level("WARNING", logger="shared.gemini_runtime"):
+        assert list(gemini_runtime.call_stream_with_retry(factory, "test_stream")) == ["ok"]
+
+    assert attempts == 2
+    assert closed == [1, 2]
+    assert "Gemini stream retry operation=test_stream attempt=1" in caplog.text
+    assert "category=temporary_outage" in caplog.text
+    assert "status=503" in caplog.text
+    assert "request_id=stream-req" in caplog.text
+    assert "retry_after=1" in caplog.text
+
+
+def test_call_stream_with_retry_never_retries_after_first_chunk(monkeypatch):
+    monkeypatch.setenv("GEMINI_MAX_ATTEMPTS", "2")
+    monkeypatch.setattr(gemini_runtime.time, "sleep", lambda _delay: None)
+    attempts = 0
+
+    def factory():
+        nonlocal attempts
+        attempts += 1
+
+        def stream():
+            yield "partial"
+            raise errors.ServerError(503, {"error": {"message": "unavailable"}})
+
+        return stream()
+
+    received = []
+    with pytest.raises(errors.ServerError):
+        for item in gemini_runtime.call_stream_with_retry(factory, "test_stream"):
+            received.append(item)
+
+    assert attempts == 1
+    assert received == ["partial"]
 
 
 def test_retry_policy_retries_timeout_and_connection_errors(monkeypatch):
