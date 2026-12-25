@@ -164,6 +164,7 @@ class GeminiService:
         if client is None:
             raise RuntimeError("Gemini API key is missing.")
 
+        started = time.perf_counter()
         response = call_with_retry(
             lambda: client.models.generate_content(
                 model=GEMINI_TEXT_MODEL,
@@ -172,8 +173,13 @@ class GeminiService:
             ),
             "text_generation",
         )
-
-        return (getattr(response, "text", "") or "").strip()
+        text = (getattr(response, "text", "") or "").strip()
+        LOGGER.info(
+            "timing stage=gemini_text_generate outcome=success duration_ms=%d chars=%d",
+            round((time.perf_counter() - started) * 1000),
+            len(text),
+        )
+        return text
 
     def generate_stream(self, prompt: str) -> Iterator[str]:
         client = self.client
@@ -182,6 +188,8 @@ class GeminiService:
             raise RuntimeError("Gemini API key is missing.")
 
         def open_stream() -> Iterator[str]:
+            started = time.perf_counter()
+            first = True
             sdk_stream = client.models.generate_content_stream(
                 model=GEMINI_TEXT_MODEL,
                 contents=prompt,
@@ -191,6 +199,12 @@ class GeminiService:
                 for chunk in sdk_stream:
                     text = getattr(chunk, "text", "") or ""
                     if text:
+                        if first:
+                            LOGGER.info(
+                                "timing stage=gemini_text_first_token duration_ms=%d",
+                                round((time.perf_counter() - started) * 1000),
+                            )
+                            first = False
                         yield text
             finally:
                 close = getattr(sdk_stream, "close", None)
@@ -199,6 +213,10 @@ class GeminiService:
                         close()
                     except Exception:
                         pass
+                LOGGER.info(
+                    "timing stage=gemini_text_stream_complete duration_ms=%d",
+                    round((time.perf_counter() - started) * 1000),
+                )
 
         yield from call_stream_with_retry(
             open_stream,

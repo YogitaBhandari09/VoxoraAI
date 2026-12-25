@@ -3,6 +3,7 @@ from typing import Any, Literal, TypedDict
 
 class GraphState(TypedDict, total=False):
     session_id: str
+    turn_id: str
     message: str
     language: Literal["en", "hi"]
     conversation_history: list[dict[str, str]]
@@ -15,3 +16,5 @@ class GraphState(TypedDict, total=False):
     final_response: str
     gemini_prompt: str
     stream_response: bool
+    limit_reached: bool
+    guest_message_count: int

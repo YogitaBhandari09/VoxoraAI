@@ -170,16 +170,23 @@ def test_audio_endpoint_transcribes_then_generates_response(monkeypatch):
             seen["transcription"] = (audio, mime_type, context)
             return "What time does breakfast start?"
 
-    async def send_message(payload):
-        seen["message"] = payload.message
+        def configured(self):
+            return False
+
+    def fake_invoke(state):
+        seen["message"] = state["message"]
+        seen["turn_id"] = state.get("turn_id")
         return {
-            "session_id": payload.session_id,
-            "response": "Breakfast starts at seven.",
-            "intent": "faq",
+            "current_intent": "faq",
+            "final_response": "Breakfast starts at seven.",
+            "conversation_history": [{"role": "user", "content": state["message"]}, {"role": "assistant", "content": "Breakfast starts at seven."}],
+            "guest_information": {},
+            "availability_results": [],
+            "booking_status": None,
         }
 
     monkeypatch.setattr(main, "gemini_service", Service())
-    monkeypatch.setattr(main, "send_message", send_message)
+    monkeypatch.setattr(main, "graph", SimpleNamespace(invoke=fake_invoke))
 
     with TestClient(main.app) as client:
         response = client.post(
@@ -193,6 +200,7 @@ def test_audio_endpoint_transcribes_then_generates_response(monkeypatch):
     assert response.json()["response"] == "Breakfast starts at seven."
     assert seen["message"] == "What time does breakfast start?"
     assert seen["transcription"][1] == "audio/webm"
+    assert isinstance(seen.get("turn_id"), str) and len(seen["turn_id"]) > 8
 
 
 def test_transcribe_maps_mp4_recording_to_supported_m4a_mime(monkeypatch):

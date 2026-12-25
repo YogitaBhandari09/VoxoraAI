@@ -331,10 +331,12 @@ function App() {
     setMessages((old) => [...old, { role: "user", content: trimmed }]);
     setStatus("thinking");
     setText("");
+    console.debug(`[ResortVoice] text_turn_start turn=${turn}`);
 
     try {
       const outcome = await runStreamedTurn({
         perform: async (signal) => {
+          const fetchStarted = performance.now();
           const response = await fetch(`${API_URL}/api/conversations/message/stream`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -346,6 +348,9 @@ function App() {
             }),
             signal,
           });
+          console.debug(
+            `[ResortVoice] text_response_headers_ms=${Math.round(performance.now() - fetchStarted)} status=${response.status}`,
+          );
           if (!response.ok) {
             throw new Error(
               await responseError(response, "The receptionist could not process your request."),
@@ -370,6 +375,11 @@ function App() {
           playingAudio: isPlayingQueueRef.current,
         });
         if (nextStatus) setStatus(nextStatus);
+        if (turnStopTimeRef.current !== null) {
+          console.debug(
+            `[ResortVoice] text_turn_total_visible_ms=${Math.round(performance.now() - turnStopTimeRef.current)} failed=${streamFailed}`,
+          );
+        }
       }
     }
   }
@@ -479,6 +489,8 @@ function App() {
         let form: FormData;
         try {
           const wavBlob = await recordingToWavBlob(rawBlob);
+          const wavReadyMs = turnStopTimeRef.current !== null ? Math.round(performance.now() - turnStopTimeRef.current) : null;
+          console.debug(`[ResortVoice] browser_recording_to_wav_ms=${wavReadyMs} bytes=${wavBlob.size}`);
           form = createAudioUploadForm(sessionId, language, wavBlob, "audio/wav");
           form.append("voice_mode", String(voiceModeRef.current));
         } catch (error) {
@@ -545,6 +557,11 @@ function App() {
               playingAudio: isPlayingQueueRef.current,
             });
             if (nextStatus) setStatus(nextStatus);
+            if (turnStopTimeRef.current !== null) {
+              console.debug(
+                `[ResortVoice] voice_turn_total_visible_ms=${Math.round(performance.now() - turnStopTimeRef.current)} failed=${streamFailed}`,
+              );
+            }
           }
         }
       };

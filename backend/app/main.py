@@ -165,6 +165,7 @@ def start_conversation(payload: StartConversationRequest):
 
 
 def save_state(session_id: str, result: dict):
+    history = result.get("conversation_history", [])
     with SessionLocal() as db:
         row = db.scalar(
             select(models.ConversationSession).where(
@@ -176,7 +177,7 @@ def save_state(session_id: str, result: dict):
             row.state_json = json.dumps(
                 {
                     "guest_information": result.get("guest_information", {}),
-                    "conversation_history": result.get("conversation_history", []),
+                    "conversation_history": history,
                 },
                 ensure_ascii=False,
             )
@@ -456,12 +457,14 @@ def _stream_turn_events(
 async def send_message(payload: MessageRequest):
     turn_id = uuid.uuid4().hex
     started_at = time.perf_counter()
+    LOGGER.info("timing stage=request_received turn_id=%s endpoint=/api/conversations/message", turn_id)
     graph_started = time.perf_counter()
 
     result = await run_in_threadpool(
         graph.invoke,
         {
             "session_id": payload.session_id,
+            "turn_id": turn_id,
             "message": payload.message,
             "language": payload.language,
         },
@@ -473,7 +476,13 @@ async def send_message(payload: MessageRequest):
         round((time.perf_counter() - graph_started) * 1000),
     )
 
+    save_started = time.perf_counter()
     save_state(payload.session_id, result)
+    LOGGER.info(
+        "timing stage=save_state turn_id=%s duration_ms=%d",
+        turn_id,
+        round((time.perf_counter() - save_started) * 1000),
+    )
 
     LOGGER.info(
         "timing stage=turn_total turn_id=%s outcome=success duration_ms=%d",
@@ -496,12 +505,14 @@ async def stream_message(payload: MessageRequest):
     turn_id = uuid.uuid4().hex
     turn_started = time.perf_counter()
     timings: dict[str, int] = {}
+    LOGGER.info("timing stage=request_received turn_id=%s endpoint=/api/conversations/message/stream", turn_id)
 
     graph_started = time.perf_counter()
     result = await run_in_threadpool(
         graph.invoke,
         {
             "session_id": payload.session_id,
+            "turn_id": turn_id,
             "message": payload.message,
             "language": payload.language,
             "stream_response": True,
@@ -538,6 +549,7 @@ async def _read_and_validate_audio(audio: UploadFile, turn_id: str) -> tuple[byt
             break
         content_buffer.extend(chunk)
     await audio.close()
+    upload_ms = round((time.perf_counter() - upload_started) * 1000)
 
     if len(content_buffer) > MAX_AUDIO_BYTES:
         raise HTTPException(
@@ -548,15 +560,15 @@ async def _read_and_validate_audio(audio: UploadFile, turn_id: str) -> tuple[byt
     content = bytes(content_buffer)
     raw_content_type = audio.content_type or ""
     mime_type = raw_content_type.split(";", 1)[0].strip().lower()
-    upload_ms = round((time.perf_counter() - upload_started) * 1000)
 
     LOGGER.info(
-        "timing stage=audio_upload turn_id=%s outcome=success duration_ms=%d bytes=%d",
+        "timing stage=audio_upload_read turn_id=%s outcome=success duration_ms=%d bytes=%d",
         turn_id,
         upload_ms,
         len(content),
     )
 
+    validate_started = time.perf_counter()
     try:
         validate_audio(content, raw_content_type)
     except ValueError as error:
@@ -567,6 +579,12 @@ async def _read_and_validate_audio(audio: UploadFile, turn_id: str) -> tuple[byt
             else 422
         )
         raise HTTPException(status_code=status_code, detail=message) from error
+    validation_ms = round((time.perf_counter() - validate_started) * 1000)
+    LOGGER.info(
+        "timing stage=audio_validation turn_id=%s duration_ms=%d",
+        turn_id,
+        validation_ms,
+    )
 
     return content, mime_type, upload_ms
 
@@ -578,6 +596,7 @@ async def _transcribe_or_raise(
     turn_id: str,
 ) -> tuple[str, int]:
     transcription_started = time.perf_counter()
+    LOGGER.info("timing stage=transcription_start turn_id=%s", turn_id)
 
     try:
         transcript = await run_in_threadpool(
@@ -711,19 +730,46 @@ async def send_audio(
     audio: UploadFile = File(...),
 ):
     turn_id = uuid.uuid4().hex
+    turn_started = time.perf_counter()
+    LOGGER.info("timing stage=request_received turn_id=%s endpoint=/api/conversations/audio", turn_id)
     content, mime_type, _upload_ms = await _read_and_validate_audio(audio, turn_id)
     transcript, _transcription_ms = await _transcribe_or_raise(content, mime_type, language, turn_id)
 
-    result = await send_message(
-        MessageRequest(
-            session_id=session_id,
-            message=transcript,
-            language="hi" if language == "hi" else "en",
-        )
+    graph_started = time.perf_counter()
+    result = await run_in_threadpool(
+        graph.invoke,
+        {
+            "session_id": session_id,
+            "turn_id": turn_id,
+            "message": transcript,
+            "language": "hi" if language == "hi" else "en",
+        },
+    )
+    LOGGER.info(
+        "timing stage=langgraph_execution turn_id=%s outcome=success duration_ms=%d",
+        turn_id,
+        round((time.perf_counter() - graph_started) * 1000),
+    )
+    save_started = time.perf_counter()
+    save_state(session_id, result)
+    LOGGER.info(
+        "timing stage=save_state turn_id=%s duration_ms=%d",
+        turn_id,
+        round((time.perf_counter() - save_started) * 1000),
+    )
+    LOGGER.info(
+        "timing stage=turn_total turn_id=%s outcome=success duration_ms=%d",
+        turn_id,
+        round((time.perf_counter() - turn_started) * 1000),
     )
 
     return {
-        **result,
+        "session_id": session_id,
+        "response": result["final_response"],
+        "intent": result["current_intent"],
+        "booking_status": result.get("booking_status"),
+        "availability": result.get("availability_results", []),
+        "history": result.get("conversation_history", []),
         "transcript": transcript,
     }
 
@@ -738,6 +784,7 @@ async def stream_audio(
     turn_id = uuid.uuid4().hex
     turn_started = time.perf_counter()
     timings: dict[str, int] = {}
+    LOGGER.info("timing stage=request_received turn_id=%s endpoint=/api/conversations/audio/stream", turn_id)
 
     content, mime_type, upload_ms = await _read_and_validate_audio(audio, turn_id)
     timings["audio_upload_ms"] = upload_ms
@@ -751,12 +798,21 @@ async def stream_audio(
         graph.invoke,
         {
             "session_id": session_id,
+            "turn_id": turn_id,
             "message": transcript,
             "language": normalized_language,
             "stream_response": True,
         },
     )
     timings["langgraph_ms"] = round((time.perf_counter() - graph_started) * 1000)
+    timings["graph_to_transcript_event_ms"] = round((time.perf_counter() - turn_started) * 1000)
+    LOGGER.info(
+        "timing stage=audio_turn_pre_stream turn_id=%s upload_ms=%d transcription_ms=%d langgraph_ms=%d",
+        turn_id,
+        timings["audio_upload_ms"],
+        timings["transcription_ms"],
+        timings["langgraph_ms"],
+    )
 
     def stream_with_transcript() -> Iterator[str]:
         yield _format_ndjson({
