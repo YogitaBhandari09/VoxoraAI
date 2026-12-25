@@ -67,13 +67,17 @@ def test_classify_intent_avoids_partial_word_false_positives():
 
 
 def test_transcribe_uses_inline_fast_path_for_small_audio(monkeypatch):
-    called = {"upload": False, "generate_content": False}
+    from backend.app.services import gemini_service as service_module
+
+    monkeypatch.setattr(service_module, "GEMINI_AUDIO_MODEL", "gemini-helium", raising=False)
+    called = {"upload": False, "generate_content": False, "config": None, "model": None}
 
     class Models:
         def generate_content(self, *, model, contents, config):
             called["generate_content"] = True
             called["model"] = model
             called["contents"] = contents
+            called["config"] = config
             return SimpleNamespace(text="Do you have a pool?")
 
     class Files:
@@ -93,6 +97,15 @@ def test_transcribe_uses_inline_fast_path_for_small_audio(monkeypatch):
     assert transcript == "Do you have a pool?"
     assert called["generate_content"] is True
     assert called["upload"] is False
+    # SDK compatibility: uses models.generate_content with [prompt, Part.from_bytes]
+    assert len(called["contents"]) == 2
+    part = called["contents"][1]
+    assert getattr(part, "inline_data", None) is not None
+    assert part.inline_data.mime_type == "audio/webm"
+    # Helium config: MINIMAL thinking, no thinking_budget, no temperature
+    assert called["config"].thinking_config.thinking_level == "MINIMAL"
+    assert getattr(called["config"].thinking_config, "thinking_budget", None) is None
+    assert getattr(called["config"], "temperature", None) is None
 
 
 def test_audio_stream_endpoint_emits_transcript_text_audio_and_done(monkeypatch):

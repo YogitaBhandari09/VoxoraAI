@@ -30,8 +30,12 @@ def test_cors_allows_production_frontend_preflight():
     )
 
 
-def test_transcribe_uploads_audio_uri_and_cleans_up_temp_file(monkeypatch):
+def test_transcribe_upload_path_uses_files_and_generate_content(monkeypatch):
+    """Large audio (>inline limit) uses Files.upload + models.generate_content(Part.from_uri)."""
     captured = {}
+    from backend.app.services import gemini_service as service_module
+
+    monkeypatch.setattr(service_module, "INLINE_AUDIO_MAX_BYTES", 10, raising=False)
 
     class Files:
         def upload(self, *, file, config):
@@ -47,16 +51,18 @@ def test_transcribe_uploads_audio_uri_and_cleans_up_temp_file(monkeypatch):
         def delete(self, *, name):
             captured["deleted_name"] = name
 
-    class Interactions:
-        def create(self, **request):
-            captured["request"] = request
-            return SimpleNamespace(output_text="Breakfast starts at seven.")
+    class Models:
+        def generate_content(self, *, model, contents, config):
+            captured["model"] = model
+            captured["contents"] = contents
+            captured["config"] = config
+            return SimpleNamespace(text="Breakfast starts at seven.")
 
     service = GeminiService.__new__(GeminiService)
     monkeypatch.setattr(
         service,
         "client",
-        SimpleNamespace(files=Files(), interactions=Interactions()),
+        SimpleNamespace(files=Files(), models=Models()),
         raising=False,
     )
 
@@ -65,12 +71,13 @@ def test_transcribe_uploads_audio_uri_and_cleans_up_temp_file(monkeypatch):
     assert transcript == "Breakfast starts at seven."
     assert captured["upload_bytes"] == valid_webm()
     assert captured["mime_type"] == "audio/webm"
-    assert captured["request"]["input"][1] == {
-        "type": "audio",
-        "uri": "https://files.example/audio",
-        "mime_type": "audio/webm",
-    }
-    assert captured["request"]["store"] is False
+    assert captured["model"]  # uses configured audio model
+    # contents are [prompt, Part.from_uri(...)]
+    assert len(captured["contents"]) == 2
+    part = captured["contents"][1]
+    assert getattr(part, "file_data", None) is not None
+    assert part.file_data.file_uri == "https://files.example/audio"
+    assert part.file_data.mime_type == "audio/webm"
     assert captured["deleted_name"] == "files/audio"
     assert not captured["path"].exists()
 
@@ -78,7 +85,9 @@ def test_transcribe_uploads_audio_uri_and_cleans_up_temp_file(monkeypatch):
 def test_transcription_retries_provider_503_without_reuploading_audio(monkeypatch):
     from google.genai import errors
     from shared import gemini_runtime
+    from backend.app.services import gemini_service as service_module
 
+    monkeypatch.setattr(service_module, "INLINE_AUDIO_MAX_BYTES", 10, raising=False)
     monkeypatch.setenv("GEMINI_MAX_ATTEMPTS", "2")
     retry_delays = []
     monkeypatch.setattr(gemini_runtime.time, "sleep", retry_delays.append)
@@ -97,19 +106,18 @@ def test_transcription_retries_provider_503_without_reuploading_audio(monkeypatc
         def delete(self, *, name):
             assert name == "files/audio"
 
-    class Interactions:
-        def create(self, **_request):
-            assert _request["store"] is False
+    class Models:
+        def generate_content(self, **_request):
             calls["transcribe"] += 1
             if calls["transcribe"] == 1:
                 raise errors.ServerError(503, {"error": {"message": "unavailable"}})
-            return SimpleNamespace(output_text="Hello.")
+            return SimpleNamespace(text="Hello.")
 
     service = GeminiService.__new__(GeminiService)
     monkeypatch.setattr(
         service,
         "client",
-        SimpleNamespace(files=Files(), interactions=Interactions()),
+        SimpleNamespace(files=Files(), models=Models()),
         raising=False,
     )
 
@@ -206,6 +214,115 @@ def test_transcribe_maps_mp4_recording_to_supported_m4a_mime(monkeypatch):
     mp4_audio = b"\x00\x00\x00\x18ftypmp42" + bytes(100)
     assert service.transcribe(mp4_audio, "audio/mp4", "Language: en") == "Hello."
     assert captured["part"].inline_data.mime_type == "audio/m4a"
+
+
+def test_inline_transcription_uses_helium_minimal_and_no_retries_on_timeout(monkeypatch):
+    from backend.app.services import gemini_service as service_module
+
+    monkeypatch.setenv("GEMINI_MAX_ATTEMPTS", "2")
+    monkeypatch.setattr(service_module, "GEMINI_AUDIO_MODEL", "gemini-helium", raising=False)
+    calls = []
+
+    class APITimeoutError(Exception):
+        pass
+
+    class Models:
+        def generate_content(self, *, model, contents, config):
+            calls.append({"model": model, "contents": contents, "config": config})
+            raise APITimeoutError("deadline")
+
+    service = GeminiService.__new__(GeminiService)
+    monkeypatch.setattr(service, "client", SimpleNamespace(models=Models()), raising=False)
+
+    with pytest.raises(APITimeoutError):
+        service.transcribe(valid_webm(), "audio/webm", "Language: en")
+
+    assert len(calls) == 1
+    cfg = calls[0]["config"]
+    assert calls[0]["model"] == "gemini-helium"
+    assert cfg.thinking_config.thinking_level == "MINIMAL"
+    # Helium must not use thinking_budget or sampling params
+    assert getattr(cfg.thinking_config, "thinking_budget", None) is None
+    assert getattr(cfg, "temperature", None) is None
+    assert len(calls[0]["contents"]) == 2
+
+
+def test_transcribe_raises_on_empty_transcript(monkeypatch):
+    class Models:
+        def generate_content(self, **_kwargs):
+            return SimpleNamespace(text="", candidates=[])
+
+    service = GeminiService.__new__(GeminiService)
+    monkeypatch.setattr(service, "client", SimpleNamespace(models=Models()), raising=False)
+
+    with pytest.raises(RuntimeError, match="empty transcript"):
+        service.transcribe(valid_webm(), "audio/webm", "Language: en")
+
+
+def test_upload_transcription_cleans_up_on_api_error(monkeypatch):
+    from google.genai import errors
+    from backend.app.services import gemini_service as service_module
+
+    monkeypatch.setattr(service_module, "INLINE_AUDIO_MAX_BYTES", 10, raising=False)
+    captured = {}
+
+    class Files:
+        def upload(self, *, file, config):
+            captured["path"] = Path(file)
+            return SimpleNamespace(
+                uri="https://files.example/audio",
+                mime_type="audio/webm",
+                name="files/audio",
+            )
+
+        def delete(self, *, name):
+            captured["deleted_name"] = name
+
+    class Models:
+        def generate_content(self, **_kwargs):
+            raise errors.ServerError(500, {"error": {"message": "boom"}})
+
+    service = GeminiService.__new__(GeminiService)
+    monkeypatch.setattr(
+        service,
+        "client",
+        SimpleNamespace(files=Files(), models=Models()),
+        raising=False,
+    )
+
+    with pytest.raises(errors.ServerError):
+        service.transcribe(valid_webm(), "audio/webm", "Language: en")
+
+    assert captured["deleted_name"] == "files/audio"
+    assert not captured["path"].exists()
+
+
+def test_upload_transcription_empty_response_raises_and_cleans_up(monkeypatch):
+    from backend.app.services import gemini_service as service_module
+
+    monkeypatch.setattr(service_module, "INLINE_AUDIO_MAX_BYTES", 10, raising=False)
+    captured = {}
+
+    class Files:
+        def upload(self, *, file, config):
+            captured["path"] = Path(file)
+            return SimpleNamespace(uri="https://files.example/audio", mime_type="audio/webm", name="files/audio")
+
+        def delete(self, *, name):
+            captured["deleted_name"] = name
+
+    class Models:
+        def generate_content(self, **_kwargs):
+            return SimpleNamespace(text="   ", candidates=[])
+
+    service = GeminiService.__new__(GeminiService)
+    monkeypatch.setattr(service, "client", SimpleNamespace(files=Files(), models=Models()), raising=False)
+
+    with pytest.raises(RuntimeError, match="empty transcript"):
+        service.transcribe(valid_webm(), "audio/webm", "Language: en")
+
+    assert captured["deleted_name"] == "files/audio"
+    assert not captured["path"].exists()
 
 
 def test_synthesize_timeout_is_bounded_and_not_retried(monkeypatch):

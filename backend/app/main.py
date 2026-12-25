@@ -526,6 +526,7 @@ async def _transcribe_or_raise(
     turn_id: str,
 ) -> tuple[str, int]:
     transcription_started = time.perf_counter()
+
     try:
         transcript = await run_in_threadpool(
             gemini_service.transcribe,
@@ -535,48 +536,121 @@ async def _transcribe_or_raise(
         )
     except Exception as error:
         category = gemini_error_category(error)
+        reason = "provider_error"
+        safe_error_message = ""
+
+        # RuntimeError messages raised by GeminiService are application-generated
+        # diagnostics (for example, an empty transcript or a missing API key).
+        # Do not log audio bytes, transcript content, request payloads, or secrets.
+        if isinstance(error, RuntimeError):
+            message = str(error).lower()
+
+            if "empty transcript" in message:
+                safe_error_message = "Gemini returned an empty transcript."
+                if "inline" in message:
+                    reason = "empty_transcript_inline"
+                elif "uploaded-file" in message:
+                    reason = "empty_transcript_uploaded_file"
+                else:
+                    reason = "empty_transcript"
+            elif "api key is missing" in message:
+                reason = "missing_api_key"
+                safe_error_message = "Gemini API key is missing."
+            else:
+                reason = "runtime_error"
+
+        duration_ms = round(
+            (time.perf_counter() - transcription_started) * 1000
+        )
         LOGGER.warning(
-            "Speech transcription failed turn_id=%s category=%s error_type=%s",
+            "Speech transcription failed turn_id=%s category=%s "
+            "error_type=%s reason=%s duration_ms=%d error_message=%s",
             turn_id,
             category,
             type(error).__name__,
+            reason,
+            duration_ms,
+            safe_error_message or "[not logged]",
         )
+
+        if reason.startswith("empty_transcript"):
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    "Speech could not be recognized. "
+                    "Please speak clearly or continue by text."
+                ),
+            ) from error
+
+        if reason == "missing_api_key" or category == "authentication":
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    "Speech transcription is not configured. "
+                    "Please continue by text."
+                ),
+            ) from error
+
         if category == "quota":
             raise HTTPException(
                 status_code=429,
-                detail="Speech transcription quota is exhausted. Please continue by text.",
+                detail=(
+                    "Speech transcription quota is exhausted. "
+                    "Please continue by text."
+                ),
             ) from error
-        if category == "authentication":
-            raise HTTPException(
-                status_code=503,
-                detail="Speech transcription is not configured. Please continue by text.",
-            ) from error
+
         if category == "timeout":
             raise HTTPException(
                 status_code=504,
-                detail="Speech transcription timed out. Please try a shorter recording or continue by text.",
+                detail=(
+                    "Speech transcription timed out. "
+                    "Please try a shorter recording or continue by text."
+                ),
             ) from error
+
         if category == "temporary_outage":
             raise HTTPException(
                 status_code=503,
-                detail="Speech transcription is temporarily unavailable. Please continue by text.",
+                detail=(
+                    "Speech transcription is temporarily unavailable. "
+                    "Please continue by text."
+                ),
             ) from error
+
         raise HTTPException(
             status_code=503,
-            detail="Speech transcription failed. Please continue by text.",
+            detail=(
+                "Speech transcription failed. "
+                "Please continue by text."
+            ),
         ) from error
 
-    transcription_ms = round((time.perf_counter() - transcription_started) * 1000)
-    LOGGER.info(
-        "timing stage=speech_transcription turn_id=%s outcome=success duration_ms=%d",
-        turn_id,
-        transcription_ms,
+    transcription_ms = round(
+        (time.perf_counter() - transcription_started) * 1000
     )
 
-    if not transcript:
-        raise HTTPException(status_code=422, detail="Could not transcribe the recording.")
-    return transcript, transcription_ms
+    if not isinstance(transcript, str) or not transcript.strip():
+        LOGGER.warning(
+            "Empty transcript after transcription turn_id=%s duration_ms=%d",
+            turn_id,
+            transcription_ms,
+        )
+        raise HTTPException(
+            status_code=422,
+            detail="Could not recognize the recording. Please try again or continue by text.",
+        )
 
+    transcript = transcript.strip()
+    LOGGER.info(
+        "timing stage=speech_transcription turn_id=%s "
+        "outcome=success duration_ms=%d transcript_chars=%d",
+        turn_id,
+        transcription_ms,
+        len(transcript),
+    )
+
+    return transcript, transcription_ms
 
 @app.post("/api/conversations/audio")
 async def send_audio(

@@ -184,6 +184,12 @@ def test_gemini_error_categories_are_distinct():
     quota_error = errors.ClientError(429, {"error": {"message": "quota exhausted"}})
     assert gemini_runtime.gemini_error_category(quota_error) == "quota"
     assert gemini_runtime.gemini_error_category(httpx.TimeoutException("deadline")) == "timeout"
+    assert gemini_runtime.gemini_error_category(errors.ServerError(503, {"error": {"message": "unavailable"}})) == "temporary_outage"
+
+
+def test_empty_transcript_runtime_error_is_provider_error_category():
+    err = RuntimeError("Gemini returned an empty transcript from inline audio transcription (finish_reasons=['STOP'], block_reason=none).")
+    assert gemini_runtime.gemini_error_category(err) == "provider_error"
 
 
 def test_retry_policy_retries_timeout_and_connection_errors(monkeypatch):
