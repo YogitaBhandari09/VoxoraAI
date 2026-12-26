@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 
 from backend.app.agent.graph import build_graph
+from backend.app.api.live import router as live_router
 from backend.app.core.config import (
     AUDIO_RATE_LIMIT_PER_MINUTE,
     FRONTEND_URL,
@@ -32,12 +33,17 @@ from backend.app.schemas.schemas import (
     ReservationModifyRequest,
     StartConversationRequest,
 )
+from backend.app.services import conversation_state
 from backend.app.services.audio_validation import MAX_AUDIO_BYTES, validate_audio
 from backend.app.services.gemini_service import GeminiService, get_tts_timeout_seconds
 from backend.app.services.rate_limiter import SlidingWindowRateLimiter
 from backend.app.services.reservation_service import seed_inventory
 from backend.app.services.sentence_splitter import SentenceBuffer
-from shared.gemini_runtime import gemini_error_category, gemini_error_metadata
+from shared.gemini_runtime import (
+    gemini_error_category,
+    gemini_error_metadata,
+    safe_generation_error_message,
+)
 
 
 LOGGER = logging.getLogger("resortvoice.performance")
@@ -100,8 +106,9 @@ app.add_middleware(
     allow_origins=allowed_origins,
     allow_credentials=True,
     allow_methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["Content-Type", "Accept"],
+    allow_headers=["Content-Type", "Accept", "X-Call-Token"],
 )
+app.include_router(live_router)
 
 
 @app.middleware("http")
@@ -165,23 +172,9 @@ def start_conversation(payload: StartConversationRequest):
 
 
 def save_state(session_id: str, result: dict):
-    history = result.get("conversation_history", [])
-    with SessionLocal() as db:
-        row = db.scalar(
-            select(models.ConversationSession).where(
-                models.ConversationSession.id == session_id
-            )
-        )
-
-        if row:
-            row.state_json = json.dumps(
-                {
-                    "guest_information": result.get("guest_information", {}),
-                    "conversation_history": history,
-                },
-                ensure_ascii=False,
-            )
-            db.commit()
+    # Uses the shared state lock so concurrent live-call transcript writes
+    # cannot interleave with a text turn's state persistence.
+    conversation_state.save_state_snapshot(session_id, result)
 
 
 def _safe_synthesize(
@@ -203,6 +196,8 @@ def _safe_synthesize(
             "success" if audio else "empty",
             duration_ms,
         )
+        if not audio:
+            return None, duration_ms, "empty_audio"
         return audio, duration_ms, None
     except Exception as error:
         category = gemini_error_category(error)
@@ -274,15 +269,21 @@ def _drain_ready_audio(
                 "mime_type": "audio/wav",
             })
         elif error_category:
+            if error_category == "quota":
+                detail = "Speech generation quota is exhausted."
+            elif error_category == "empty_audio":
+                detail = "Speech generation returned no audio."
+            elif error_category == "timeout":
+                detail = "Speech generation timed out."
+            elif error_category == "authentication":
+                detail = "Speech generation is not configured."
+            else:
+                detail = "Speech generation is temporarily unavailable."
             yield _format_ndjson({
                 "type": "audio_error",
                 "index": idx,
                 "category": error_category,
-                "detail": (
-                    "Speech generation quota is exhausted."
-                    if error_category == "quota"
-                    else "Speech generation is temporarily unavailable."
-                ),
+                "detail": detail,
             })
 
 
@@ -390,16 +391,8 @@ def _stream_turn_events(
                 elapsed_ms,
             )
             cancel_pending_tts()
-            if partial:
-                detail = (
-                    "The assistant's response was interrupted. "
-                    "Please try again."
-                )
-            else:
-                detail = (
-                    "I am sorry, the online assistant is temporarily "
-                    "unavailable. Please try again or ask our front desk."
-                )
+            detail = safe_generation_error_message(category, partial=partial)
+            if not partial:
                 accumulated.append(detail)
             # Never append fallback text after partial output: the user
             # already sees the streamed prefix, so emit an error event only.
@@ -431,7 +424,14 @@ def _stream_turn_events(
             result["conversation_history"] = result["conversation_history"] + [
                 {"role": "assistant", "content": response}
             ]
-        save_state(session_id, result)
+        try:
+            save_state(session_id, result)
+        except Exception as error:
+            LOGGER.warning(
+                "text_turn_state_save_failed turn_id=%s error_type=%s",
+                turn_id,
+                type(error).__name__,
+            )
 
     timings["text_complete_ms"] = round((time.perf_counter() - turn_started) * 1000)
 

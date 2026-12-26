@@ -14,3 +14,6 @@ frontend/node_modules/
 frontend/dist/
 data/chroma/
 backend/.pytest_cache/
+
+# Generated TypeScript build cache
+*.tsbuildinfo

@@ -7,6 +7,8 @@ import {
   runStreamedTurn,
   statusAfterStream,
   streamErrorMessage,
+  textResponseError,
+  tryAcquireFlag,
 } from "../src/streaming.js";
 
 function streamResponse(chunks, { keepOpen = false } = {}) {
@@ -207,4 +209,75 @@ test("consumeNdjsonStream handles trailing line without newline", async () => {
   const result = await consumeNdjsonStream(response, { onEvent: () => {} });
   assert.equal(result.done, true);
   assert.equal(result.errorEvent, null);
+});
+
+test("naturally closed stream is not cancelled after completion", async () => {
+  let cancelled = false;
+  const encoder = new TextEncoder();
+  const body = new ReadableStream({
+    start(controller) {
+      controller.enqueue(encoder.encode('{"type":"text","text":"Hello"}\n{"type":"done"}\n'));
+      controller.close();
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+  const response = new Response(body, {
+    status: 200,
+    headers: { "Content-Type": "application/x-ndjson" },
+  });
+  const events = [];
+  const result = await runStreamedTurn({
+    perform: async () => response,
+    onEvent: (event) => events.push(event),
+  });
+  assert.equal(result.ok, true);
+  assert.equal(cancelled, false);
+  assert.deepEqual(events.map((event) => event.type), ["text", "done"]);
+});
+
+test("rapid duplicate submits are single-flight and allow a later legitimate retry", async () => {
+  const busyFlag = { current: false };
+  let requests = 0;
+  let sent = 0;
+  let releaseFirst;
+  const firstGate = new Promise((resolve) => {
+    releaseFirst = resolve;
+  });
+
+  async function send(message) {
+    if (!message || !tryAcquireFlag(busyFlag)) return;
+    requests += 1;
+    sent += 1;
+    try {
+      await firstGate;
+    } finally {
+      busyFlag.current = false;
+    }
+  }
+
+  const first = send("Hello");
+  const duplicateClick = send("Hello");
+  const duplicateEnter = send("Hello");
+  await Promise.all([duplicateClick, duplicateEnter]);
+  assert.equal(requests, 1);
+  assert.equal(sent, 1);
+
+  releaseFirst();
+  await first;
+
+  // Once the turn has finished, a new Send is allowed again.
+  await send("Next question");
+  assert.equal(requests, 2);
+  assert.equal(sent, 2);
+});
+
+test("textResponseError separates rate limits, outages and timeouts", async () => {
+  const quota = await textResponseError(new Response(JSON.stringify({ detail: "Quota exceeded" }), { status: 429 }), "fallback");
+  assert.equal(quota, "Quota exceeded");
+  assert.match(await textResponseError(new Response(null, { status: 429 }), "fallback"), /usage limit/);
+  assert.match(await textResponseError(new Response(null, { status: 503 }), "fallback"), /temporarily unavailable/);
+  assert.match(await textResponseError(new Response(null, { status: 504 }), "fallback"), /too long/);
+  assert.equal(await textResponseError(new Response(null, { status: 400 }), "fallback"), "fallback");
 });

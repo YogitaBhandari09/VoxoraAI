@@ -1,15 +1,26 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useReducer, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
+import { GoogleGenAI, InteractionWebRTCTransport } from "@google/genai";
 import { microphoneErrorMessage, playbackErrorDetails, responseError } from "./audioErrors.js";
 import { audioDataUrl, createAudioUploadForm, recordingToWavBlob } from "./audioPipeline.js";
-import { isComposerBusy, runStreamedTurn, statusAfterStream, streamErrorMessage } from "./streaming.js";
+import { conversationReducer, createConversationState } from "./conversationState.js";
+import {
+  buildTextMessagePayload,
+  createLiveVoiceController,
+  DEFAULT_TEXT_VOICE_MODE,
+  fetchLiveStatus,
+  liveErrorMessage,
+  type LiveCallStatus,
+  type LiveEndedEvent,
+  type LiveTranscriptEvent,
+  type LiveVoiceController,
+} from "./liveVoice.js";
+import { isComposerBusy, runStreamedTurn, statusAfterStream, streamErrorMessage, textResponseError, tryAcquireFlag } from "./streaming.js";
+import { createAudioPlayback, resolveVoiceOutputFailure } from "./voicePlayback.js";
 import "./styles.css";
 
-type Message = {
-  role: "assistant" | "user";
-  content: string;
-  isError?: boolean;
-};
+const LIVE_DISABLED_NOTICE =
+  "Live voice is not enabled on the server. You can still use the classic microphone or text.";
 
 type Status =
   | "connecting"
@@ -19,6 +30,9 @@ type Status =
   | "thinking"
   | "generating"
   | "speaking"
+  | "interrupted"
+  | "reconnecting"
+  | "ended"
   | "error";
 
 type AudioQueueItem = {
@@ -37,7 +51,24 @@ function statusLabel(status: Status): string {
     case "thinking": return "Thinking...";
     case "generating": return "Preparing voice...";
     case "speaking": return "Speaking...";
+    case "interrupted": return "Interrupted";
+    case "reconnecting": return "Reconnecting...";
+    case "ended": return "Call ended";
     case "error": return "Needs attention";
+  }
+}
+
+function liveStatusToStatus(status: LiveCallStatus): Status | null {
+  switch (status) {
+    case "connecting": return "connecting";
+    case "listening": return "listening";
+    case "thinking": return "thinking";
+    case "speaking": return "speaking";
+    case "interrupted": return "interrupted";
+    case "reconnecting": return "reconnecting";
+    case "ended": return "ended";
+    case "error": return "error";
+    default: return null;
   }
 }
 
@@ -50,15 +81,29 @@ function defaultGreeting(language: "en" | "hi"): string {
 function App() {
   const [sessionId, setSessionId] = useState("");
   const [language, setLanguage] = useState<"en" | "hi">("en");
-  const [messages, setMessages] = useState<Message[]>([
-    { role: "assistant", content: defaultGreeting("en") },
-  ]);
+  // The greeting is created exactly once; streamed assistant text always goes
+  // into a new turn-scoped bubble through the pure conversation reducer.
+  const [conversation, dispatch] = useReducer(
+    conversationReducer,
+    defaultGreeting("en"),
+    createConversationState,
+  );
+  const messages = conversation.messages;
+  const liveNotice = conversation.liveNotice;
   const [status, setStatus] = useState<Status>("connecting");
   const [text, setText] = useState("");
   const [recording, setRecording] = useState(false);
-  const [voiceMode, setVoiceMode] = useState(true);
+  const [voiceMode, setVoiceMode] = useState(DEFAULT_TEXT_VOICE_MODE);
   const [manualPlaybackRequired, setManualPlaybackRequired] = useState(false);
   const [connectionError, setConnectionError] = useState(false);
+  const [liveStatus, setLiveStatus] = useState({
+    enabled: false,
+    provider_configured: false,
+    transport: "webrtc",
+    model: "gemini-live-1",
+  });
+  const [liveActive, setLiveActive] = useState(false);
+  const [liveFallback, setLiveFallback] = useState(false);
 
   const recorderRef = useRef<MediaRecorder | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -72,14 +117,33 @@ function App() {
   const voiceBusyRef = useRef(false);
   const textBusyRef = useRef(false);
   const discardRecordingRef = useRef(false);
-  const voiceModeRef = useRef(true);
+  const voiceModeRef = useRef(DEFAULT_TEXT_VOICE_MODE);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const firstPlaybackLoggedRef = useRef<number | null>(null);
   const turnStopTimeRef = useRef<number | null>(null);
+  const lastFailedTextRef = useRef<string>("");
+  const liveControllerRef = useRef<LiveVoiceController | null>(null);
+  const liveActiveRef = useRef(false);
+  const liveAudioRef = useRef<HTMLAudioElement | null>(null);
+  const sessionRequestRef = useRef(0);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages]);
+
+  useEffect(() => {
+    let cancelled = false;
+    fetchLiveStatus({ apiUrl: API_URL })
+      .then((status) => {
+        if (!cancelled) setLiveStatus(status as typeof liveStatus);
+      })
+      .catch(() => {
+        // If status is unavailable the classic voice path stays available.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const stopAudioQueue = useCallback(() => {
     audioQueueRef.current = [];
@@ -96,6 +160,7 @@ function App() {
   }, []);
 
   const startSession = useCallback(async (lang: "en" | "hi", resetMessages = false) => {
+    const requestId = ++sessionRequestRef.current;
     setStatus("connecting");
     setConnectionError(false);
     try {
@@ -108,33 +173,38 @@ function App() {
         throw new Error(await responseError(response, "Could not start the conversation."));
       }
       const data = await response.json();
+      // A slow earlier start request (for example StrictMode's extra effect
+      // run in development) must never overwrite the newer session id.
+      if (requestId !== sessionRequestRef.current) return;
       setSessionId(data.session_id);
       setConnectionError(false);
       setStatus("ready");
       if (resetMessages) {
-        setMessages([{ role: "assistant", content: data.response || defaultGreeting(lang) }]);
+        dispatch({ type: "reset", greeting: data.response || defaultGreeting(lang) });
       }
     } catch {
+      if (requestId !== sessionRequestRef.current) return;
       setConnectionError(true);
       setStatus("error");
-      setMessages((old) => [
-        ...old,
-        {
-          role: "assistant",
-          isError: true,
-          content: "Could not connect to the voice service. The server may be waking up — please retry.",
-        },
-      ]);
+      dispatch({
+        type: "assistant_error",
+        content: "Could not connect to the voice service. The server may be waking up - please retry.",
+      });
     }
   }, []);
 
   useEffect(() => {
     startSession("en", false);
     return () => {
+      sessionRequestRef.current += 1;
       turnRef.current += 1;
       requestRef.current?.abort();
       streamRef.current?.getTracks().forEach((track) => track.stop());
       stopAudioQueue();
+      const live = liveControllerRef.current;
+      liveControllerRef.current = null;
+      liveActiveRef.current = false;
+      if (live) void live.endCall().catch(() => undefined);
     };
   }, [startSession, stopAudioQueue]);
 
@@ -155,70 +225,69 @@ function App() {
     isPlayingQueueRef.current = true;
     lastAudioUrlRef.current = next.url;
 
-    const audio = new Audio(next.url);
-    audioRef.current = audio;
-
-    audio.onplay = () => {
-      if (turn !== turnRef.current) return;
-      setManualPlaybackRequired(false);
-      setStatus("speaking");
-      if (turnStopTimeRef.current !== null && firstPlaybackLoggedRef.current !== turn) {
-        firstPlaybackLoggedRef.current = turn;
-        const latencyMs = Math.round(performance.now() - turnStopTimeRef.current);
-        console.debug(`[ResortVoice] time_to_first_audible_playback_ms=${latencyMs}`);
-      }
-    };
-    audio.onended = () => {
-      if (turn !== turnRef.current) return;
-      playNextInQueue(turn, streamDoneRef);
-    };
-    audio.onerror = () => {
-      if (turn !== turnRef.current) return;
-      setStatus("ready");
-      setMessages((old) => [
-        ...old,
-        {
-          role: "assistant",
-          isError: true,
+    const audio = createAudioPlayback(next.url, {
+      onPlay: () => {
+        if (turn !== turnRef.current) return;
+        setManualPlaybackRequired(false);
+        setStatus("speaking");
+        if (turnStopTimeRef.current !== null && firstPlaybackLoggedRef.current !== turn) {
+          firstPlaybackLoggedRef.current = turn;
+          const latencyMs = Math.round(performance.now() - turnStopTimeRef.current);
+          console.debug(`[ResortVoice] time_to_first_audible_playback_ms=${latencyMs}`);
+        }
+      },
+      onEnded: () => {
+        if (turn !== turnRef.current) return;
+        playNextInQueue(turn, streamDoneRef);
+      },
+      onError: () => {
+        if (turn !== turnRef.current) return;
+        setStatus("ready");
+        dispatch({
+          type: "assistant_error",
           content: "Audio playback failed. The text response is still available above.",
-        },
-      ]);
-      isPlayingQueueRef.current = false;
-    };
-
-    audio.play().catch((error) => {
-      if (turn !== turnRef.current) return;
-      if (error instanceof DOMException && error.name === "AbortError") return;
-      const details = playbackErrorDetails(error);
-      isPlayingQueueRef.current = false;
-      setManualPlaybackRequired(details.needsUserGesture);
-      setStatus(details.needsUserGesture ? "ready" : "error");
-      if (details.needsUserGesture) {
-        // Put the item back at the front so the user gesture button plays it immediately.
-        audioQueueRef.current.unshift(next);
-      }
-      setMessages((old) => [
-        ...old,
-        {
-          role: "assistant",
+        });
+        isPlayingQueueRef.current = false;
+      },
+      onPlaybackError: (error) => {
+        if (turn !== turnRef.current) return;
+        if (error instanceof DOMException && error.name === "AbortError") return;
+        const details = playbackErrorDetails(error);
+        isPlayingQueueRef.current = false;
+        setManualPlaybackRequired(details.needsUserGesture);
+        setStatus(details.needsUserGesture ? "ready" : "error");
+        if (details.needsUserGesture) {
+          // Put the item back at the front so the user gesture button plays it immediately.
+          audioQueueRef.current.unshift(next);
+        }
+        dispatch({
+          type: "assistant_error",
           isError: !details.needsUserGesture,
           content: `${details.message} The text response is still available above.`,
-        },
-      ]);
+        });
+      },
     });
+    audioRef.current = audio;
   }, []);
 
   const enqueueAudio = useCallback(
-    (payload: { audio_base64: string; mime_type?: string }, turn: number, streamDoneRef: { current: boolean }) => {
-      if (!voiceModeRef.current || turn !== turnRef.current) return;
+    (
+      payload: { audio_base64: string; mime_type?: string },
+      turn: number,
+      streamDoneRef: { current: boolean },
+      allowed: boolean,
+    ) => {
+      if (!allowed || turn !== turnRef.current) return false;
       try {
         const url = audioDataUrl(payload);
         audioQueueRef.current.push({ url, turn });
         if (!isPlayingQueueRef.current) {
           playNextInQueue(turn, streamDoneRef);
         }
+        return true;
       } catch (error) {
         console.debug("[ResortVoice] skipped invalid audio chunk", error);
+        return false;
       }
     },
     [playNextInQueue],
@@ -229,10 +298,30 @@ function App() {
     options: {
       onTranscript?: (transcript: string) => void;
       streamDoneRef: { current: boolean };
+      retryableErrors?: boolean;
+      allowAudio?: boolean;
+      expectAudio?: boolean;
+      language?: "en" | "hi";
     },
   ) {
+    const retryable = Boolean(options.retryableErrors);
+    const audioAllowed = options.allowAudio ?? voiceModeRef.current;
+    const expectAudio = options.expectAudio ?? audioAllowed;
+    const turnLanguage = options.language ?? language;
+    const turnState: {
+      text: string;
+      audioReceived: boolean;
+      audioError: { category: string; detail: string } | null;
+      streamError: boolean;
+      voiceResolved: boolean;
+    } = {
+      text: "",
+      audioReceived: false,
+      audioError: null,
+      streamError: false,
+      voiceResolved: false,
+    };
     let firstText = true;
-    let assistantMessageCreated = false;
 
     const appendAssistantText = (delta: string) => {
       if (!delta || turn !== turnRef.current) return;
@@ -242,20 +331,28 @@ function App() {
           `[ResortVoice] time_to_first_text_ms=${Math.round(performance.now() - turnStopTimeRef.current)}`,
         );
       }
-      setMessages((old) => {
-        if (!assistantMessageCreated) {
-          assistantMessageCreated = true;
-          return [...old, { role: "assistant", content: delta }];
-        }
-        const next = [...old];
-        for (let i = next.length - 1; i >= 0; i -= 1) {
-          if (next[i].role === "assistant") {
-            next[i] = { ...next[i], content: next[i].content + delta };
-            break;
-          }
-        }
-        return next;
+      turnState.text += delta;
+      dispatch({ type: "assistant_delta", turnId: turn, delta });
+    };
+
+    const resolveVoiceOutput = () => {
+      if (!expectAudio || turnState.streamError || turnState.voiceResolved) return;
+      const failure =
+        turnState.audioError ||
+        (!turnState.audioReceived ? { category: "missing_audio", detail: "" } : null);
+      const spokenText = turnState.text.trim();
+      if (!failure || !spokenText) return;
+      turnState.voiceResolved = true;
+      const { fallback, notice } = resolveVoiceOutputFailure({
+        failure,
+        text: spokenText,
+        language: turnLanguage,
+        canFallback: !turnState.audioReceived,
       });
+      console.debug(
+        `[ResortVoice] voice_output_failed category=${failure.category} fallback_spoken=${fallback.spoken} turn=${turn}`,
+      );
+      dispatch({ type: "assistant_error", content: notice });
     };
 
     const onEvent = (event: any) => {
@@ -271,11 +368,19 @@ function App() {
       } else if (event.type === "text") {
         appendAssistantText(String(event.text || ""));
       } else if (event.type === "audio") {
-        enqueueAudio(event, turn, options.streamDoneRef);
+        if (enqueueAudio(event, turn, options.streamDoneRef, audioAllowed)) {
+          turnState.audioReceived = true;
+        }
       } else if (event.type === "audio_error") {
-        console.debug("[ResortVoice] audio chunk error", event.category);
+        turnState.audioError = {
+          category: typeof event.category === "string" ? event.category : "provider_error",
+          detail: typeof event.detail === "string" ? event.detail : "",
+        };
+        console.debug(`[ResortVoice] audio_error category=${turnState.audioError.category}`);
       } else if (event.type === "done") {
         options.streamDoneRef.current = true;
+        dispatch({ type: "assistant_done", turnId: turn });
+        resolveVoiceOutput();
         if (event.timings_ms) {
           console.debug("[ResortVoice] server_timings_ms", event.timings_ms);
         }
@@ -284,40 +389,166 @@ function App() {
 
     const onErrorEvent = (event: any) => {
       if (turn !== turnRef.current) return;
+      turnState.streamError = true;
       const detail =
         (typeof event?.detail === "string" && event.detail.trim()) ||
         (typeof event?.message === "string" && event.message.trim()) ||
-        "The assistant is temporarily unavailable. Please try again.";
-      setMessages((old) => [
-        ...old,
-        { role: "assistant", isError: true, content: detail },
-      ]);
+        "I am sorry, the online assistant is temporarily unavailable. Please try again or ask our front desk.";
+      dispatch({
+        type: "assistant_error",
+        turnId: turn,
+        retryable,
+        content: detail,
+      });
     };
 
     const onError = (error: unknown) => {
       if (turn !== turnRef.current) return;
-      setMessages((old) => [
-        ...old,
-        { role: "assistant", isError: true, content: streamErrorMessage(error) },
-      ]);
+      turnState.streamError = true;
+      dispatch({
+        type: "assistant_error",
+        turnId: turn,
+        retryable,
+        content: streamErrorMessage(error),
+      });
     };
 
     return { onEvent, onErrorEvent, onError };
   }
 
-  async function sendMessage(value: string) {
+  const setLiveController = useCallback((controller: LiveVoiceController | null) => {
+    liveControllerRef.current = controller;
+    const active = Boolean(controller && controller.isActive());
+    liveActiveRef.current = active;
+    setLiveActive(active);
+  }, []);
+
+  const clearLiveController = useCallback(async (options?: { end?: boolean }) => {
+    const controller = liveControllerRef.current;
+    liveControllerRef.current = null;
+    liveActiveRef.current = false;
+    setLiveActive(false);
+    if (options?.end && controller) {
+      try { await controller.endCall(); } catch { /* cleanup is best effort */ }
+    }
+  }, []);
+
+  const handleLiveTranscript = useCallback((event: LiveTranscriptEvent) => {
+    dispatch({
+      type: "transcript",
+      transcriptId: event.transcript_id,
+      role: event.role,
+      content: event.content,
+      final: event.final,
+    });
+  }, []);
+
+  const handleLiveStatus = useCallback((next: LiveCallStatus) => {
+    const mapped = liveStatusToStatus(next);
+    if (mapped) setStatus(mapped);
+    if (next === "ended" || next === "error" || next === "idle") {
+      liveActiveRef.current = false;
+      setLiveActive(false);
+      liveControllerRef.current = null;
+    }
+  }, []);
+
+  const endLiveCall = useCallback(async () => {
+    const controller = liveControllerRef.current;
+    if (!controller) {
+      liveActiveRef.current = false;
+      setLiveActive(false);
+      setStatus("ready");
+      return;
+    }
+    await clearLiveController({ end: true });
+    setStatus("ended");
+  }, [clearLiveController]);
+
+  const startLiveCall = useCallback(async () => {
+    if (!sessionId || liveActiveRef.current || voiceBusyRef.current || textBusyRef.current || recording) return;
+    if (!liveStatus.enabled) {
+      // Live voice status is a non-blocking notice, never a conversation turn.
+      dispatch({ type: "live_notice", message: LIVE_DISABLED_NOTICE });
+      return;
+    }
+    dispatch({ type: "clear_live_notice" });
+    stopAudioQueue();
+    requestRef.current?.abort();
+    requestRef.current = null;
+    setConnectionError(false);
+    setManualPlaybackRequired(false);
+
+    const audioElement = liveAudioRef.current || new Audio();
+    audioElement.autoplay = true;
+    audioElement.setAttribute?.("playsinline", "");
+    liveAudioRef.current = audioElement;
+
+    const controller = createLiveVoiceController({
+      apiUrl: API_URL,
+      fetchImpl: globalThis.fetch.bind(globalThis),
+      sdkFactory: ({ apiKey, apiVersion }) => new GoogleGenAI({ apiKey, apiVersion } as any),
+      transportFactory: (options) => new InteractionWebRTCTransport(options as any),
+      getUserMedia: (constraints) => navigator.mediaDevices.getUserMedia(constraints),
+      audioElement,
+      onStatus: handleLiveStatus,
+      onTranscript: handleLiveTranscript,
+      onError: (message) => {
+        dispatch({ type: "live_notice", message: String(message || "") });
+      },
+      onNotice: (message) => {
+        dispatch({ type: "live_notice", message: String(message || "") });
+      },
+      onEnded: (event) => {
+        liveActiveRef.current = false;
+        setLiveActive(false);
+        if (liveControllerRef.current === controller) liveControllerRef.current = null;
+        if (event.message) {
+          dispatch({ type: "live_notice", message: String(event.message) });
+        }
+        if (event.error) {
+          setStatus("error");
+          setLiveFallback(true);
+        } else {
+          setStatus("ended");
+        }
+      },
+    });
+
+    setLiveController(controller);
+    try {
+      await controller.start({ sessionId, language });
+    } catch (error) {
+      if (liveControllerRef.current === controller) {
+        liveControllerRef.current = null;
+        liveActiveRef.current = false;
+        setLiveActive(false);
+      }
+      setStatus("error");
+      dispatch({ type: "live_notice", message: liveErrorMessage(error) });
+    }
+  }, [sessionId, recording, liveStatus.enabled, stopAudioQueue, handleLiveStatus, handleLiveTranscript, setLiveController, language]);
+
+  async function sendMessage(
+    value: string,
+    options: { appendUser?: boolean; replaceRetryableError?: boolean } = {},
+  ) {
     const trimmed = value.trim();
     if (
       !trimmed ||
       !sessionId ||
       voiceBusyRef.current ||
-      textBusyRef.current ||
       recording ||
+      liveActiveRef.current ||
       status === "connecting"
     ) {
       return;
     }
-    textBusyRef.current = true;
+    // Synchronous single-flight lock: a double click, double Enter, or a
+    // duplicate event in the same tick still creates only one request and one
+    // user message.
+    if (!tryAcquireFlag(textBusyRef)) return;
+    lastFailedTextRef.current = "";
     stopAudioQueue();
     requestRef.current?.abort();
     const controller = new AbortController();
@@ -325,10 +556,21 @@ function App() {
     const turn = ++turnRef.current;
     turnStopTimeRef.current = performance.now();
     const streamDoneRef = { current: false };
-    const handlers = createStreamEventHandlers(turn, { streamDoneRef });
+    const handlers = createStreamEventHandlers(turn, {
+      streamDoneRef,
+      retryableErrors: true,
+      allowAudio: voiceModeRef.current,
+      expectAudio: voiceModeRef.current,
+      language,
+    });
     let streamFailed = false;
 
-    setMessages((old) => [...old, { role: "user", content: trimmed }]);
+    if (options.replaceRetryableError) {
+      dispatch({ type: "clear_retryable_error" });
+    }
+    if (options.appendUser !== false) {
+      dispatch({ type: "user_message", content: trimmed });
+    }
     setStatus("thinking");
     setText("");
     console.debug(`[ResortVoice] text_turn_start turn=${turn}`);
@@ -340,12 +582,14 @@ function App() {
           const response = await fetch(`${API_URL}/api/conversations/message/stream`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              session_id: sessionId,
-              message: trimmed,
-              language,
-              voice_mode: voiceModeRef.current,
-            }),
+            body: JSON.stringify(
+              buildTextMessagePayload({
+                sessionId,
+                message: trimmed,
+                language,
+                voiceMode: voiceModeRef.current,
+              }),
+            ),
             signal,
           });
           console.debug(
@@ -353,7 +597,7 @@ function App() {
           );
           if (!response.ok) {
             throw new Error(
-              await responseError(response, "The receptionist could not process your request."),
+              await textResponseError(response, "The receptionist could not process your request."),
             );
           }
           return response;
@@ -375,6 +619,7 @@ function App() {
           playingAudio: isPlayingQueueRef.current,
         });
         if (nextStatus) setStatus(nextStatus);
+        lastFailedTextRef.current = streamFailed ? trimmed : "";
         if (turnStopTimeRef.current !== null) {
           console.debug(
             `[ResortVoice] text_turn_total_visible_ms=${Math.round(performance.now() - turnStopTimeRef.current)} failed=${streamFailed}`,
@@ -398,6 +643,10 @@ function App() {
   }
 
   function stopPlayback() {
+    if (liveActiveRef.current) {
+      liveControllerRef.current?.stopPlayback();
+      return;
+    }
     turnRef.current += 1;
     requestRef.current?.abort();
     requestRef.current = null;
@@ -424,7 +673,7 @@ function App() {
       setStatus("processing");
       return;
     }
-    if (voiceBusyRef.current || textBusyRef.current || status === "connecting") return;
+    if (voiceBusyRef.current || textBusyRef.current || liveActiveRef.current || status === "connecting") return;
     stopAudioQueue();
     requestRef.current?.abort();
     voiceBusyRef.current = true;
@@ -449,14 +698,10 @@ function App() {
         voiceBusyRef.current = false;
         setRecording(false);
         setStatus("error");
-        setMessages((old) => [
-          ...old,
-          {
-            role: "assistant",
-            isError: true,
-            content: "The microphone recording failed. Please try again or use text input.",
-          },
-        ]);
+        dispatch({
+          type: "assistant_error",
+          content: "The microphone recording failed. Please try again or use text input.",
+        });
       };
       recorder.onstop = async () => {
         const turn = ++turnRef.current;
@@ -471,14 +716,10 @@ function App() {
         if (!sessionId) {
           voiceBusyRef.current = false;
           setStatus("error");
-          setMessages((old) => [
-            ...old,
-            {
-              role: "assistant",
-              isError: true,
-              content: "The conversation is not connected yet. Please wait and try again.",
-            },
-          ]);
+          dispatch({
+            type: "assistant_error",
+            content: "The conversation is not connected yet. Please wait and try again.",
+          });
           return;
         }
         const recordingType =
@@ -491,20 +732,19 @@ function App() {
           const wavBlob = await recordingToWavBlob(rawBlob);
           const wavReadyMs = turnStopTimeRef.current !== null ? Math.round(performance.now() - turnStopTimeRef.current) : null;
           console.debug(`[ResortVoice] browser_recording_to_wav_ms=${wavReadyMs} bytes=${wavBlob.size}`);
-          form = createAudioUploadForm(sessionId, language, wavBlob, "audio/wav");
-          form.append("voice_mode", String(voiceModeRef.current));
+          // The classic recorded-voice route always enables spoken replies.
+          // The text voice toggle only affects text-only turns.
+          form = createAudioUploadForm(sessionId, language, wavBlob, "audio/wav", {
+            voiceMode: true,
+          });
         } catch (error) {
           if (turn === turnRef.current) {
             voiceBusyRef.current = false;
             setStatus("error");
-            setMessages((old) => [
-              ...old,
-              {
-                role: "assistant",
-                isError: true,
-                content: error instanceof Error ? error.message : "The recording could not be prepared for upload.",
-              },
-            ]);
+            dispatch({
+              type: "assistant_error",
+              content: error instanceof Error ? error.message : "The recording could not be prepared for upload.",
+            });
           }
           return;
         }
@@ -517,8 +757,11 @@ function App() {
         setStatus("processing");
         const handlers = createStreamEventHandlers(turn, {
           streamDoneRef,
+          allowAudio: true,
+          expectAudio: true,
+          language,
           onTranscript: (transcript) => {
-            setMessages((old) => [...old, { role: "user", content: transcript }]);
+            dispatch({ type: "user_message", content: transcript });
           },
         });
         let streamFailed = false;
@@ -575,18 +818,15 @@ function App() {
       voiceBusyRef.current = false;
       setStatus("error");
       const message = microphoneErrorMessage(error);
-      setMessages((old) => [
-        ...old,
-        {
-          role: "assistant",
-          isError: true,
-          content: `${message} Please use the text input instead if needed.`,
-        },
-      ]);
+      dispatch({
+        type: "assistant_error",
+        content: `${message} Please use the text input instead if needed.`,
+      });
     }
   }
 
   function endConversation() {
+    void clearLiveController({ end: true });
     stopPlayback();
     if (recording) {
       discardRecordingRef.current = true;
@@ -614,8 +854,25 @@ function App() {
             onClick={toggleVoiceMode}
             aria-pressed={voiceMode}
             aria-label={voiceMode ? "Turn voice responses off" : "Turn voice responses on"}
+            disabled={liveActive}
+            title={liveActive ? "End the live call before changing classic text voice mode" : undefined}
           >
             Voice {voiceMode ? "on" : "off"}
+          </button>
+          <button
+            type="button"
+            className={`end-button ${liveActive ? "active-toggle live-toggle" : ""}`}
+            onClick={liveActive ? endLiveCall : startLiveCall}
+            disabled={status === "connecting" || (!liveActive && (recording || textBusyRef.current || voiceBusyRef.current))}
+            aria-pressed={liveActive}
+            aria-label={liveActive ? "End live call" : "Start live call"}
+            title={
+              liveStatus.enabled
+                ? (liveActive ? "End the live Gemini voice call" : "Start a live Gemini voice call")
+                : "Live Gemini voice is not enabled on the server"
+            }
+          >
+            {liveActive ? "End live call" : "Start live call"}
           </button>
           <button type="button" className="end-button" onClick={stopPlayback}>
             Stop audio
@@ -657,12 +914,44 @@ function App() {
                     Retry connection
                   </button>
                 )}
+                {message.isError && message.retryable && !connectionError && index === messages.length - 1 && lastFailedTextRef.current && (
+                  <button
+                    type="button"
+                    className="retry-button"
+                    onClick={() =>
+                      sendMessage(lastFailedTextRef.current, {
+                        appendUser: false,
+                        replaceRetryableError: true,
+                      })
+                    }
+                  >
+                    Retry message
+                  </button>
+                )}
               </div>
             </div>
           ))}
           <div ref={messagesEndRef} />
         </div>
 
+        {liveActive && (
+          <div className="live-call-banner" role="status" aria-live="polite">
+            <div>
+              <strong>Live call active</strong>
+              <p>Speak naturally. The receptionist can hear you and may be interrupted.</p>
+            </div>
+            <button type="button" className="end-button live-stop" onClick={endLiveCall}>
+              End call
+            </button>
+          </div>
+        )}
+        {liveNotice ? (
+          <p className="live-call-note" role="status" aria-live="polite">{liveNotice}</p>
+        ) : !liveStatus.enabled && !liveFallback ? (
+          <p className="live-call-note" role="status">Live Gemini voice is off on the server. The classic microphone and text chat still work.</p>
+        ) : liveFallback ? (
+          <p className="live-call-note" role="status">Live voice is unavailable right now. Use the classic microphone or continue by text.</p>
+        ) : null}
         <form
           className="composer"
           onSubmit={(event) => {
@@ -679,19 +968,21 @@ function App() {
             type="button"
             className={`mic ${recording ? "active" : ""}`}
             onClick={toggleRecording}
-            disabled={!sessionId || textBusyRef.current || status === "connecting"}
+            disabled={!sessionId || textBusyRef.current || status === "connecting" || liveActive}
             aria-pressed={recording}
             aria-label={recording ? "Stop recording" : "Start voice recording"}
             title={recording ? "Stop recording" : "Speak to the receptionist"}
           >
-            <span>{recording ? "■" : "●"}</span>
+            <span>{recording ? "Stop" : "Mic"}</span>
           </button>
           <input
             value={text}
             onChange={(event) => setText(event.target.value)}
-            disabled={recording || status === "connecting"}
+            disabled={recording || status === "connecting" || liveActive}
             placeholder={
-              recording
+              liveActive
+                ? "Live call active... speak naturally or end the call to type"
+                : recording
                 ? "Listening... tap stop when done"
                 : status === "connecting"
                   ? "Connecting to receptionist..."
@@ -701,7 +992,7 @@ function App() {
           <button
             type="submit"
             className="send"
-            disabled={!text.trim() || !sessionId || isBusy || recording}
+            disabled={!text.trim() || !sessionId || isBusy || recording || liveActive}
           >
             Send
           </button>

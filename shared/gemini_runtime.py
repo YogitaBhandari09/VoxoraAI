@@ -346,6 +346,40 @@ def gemini_error_metadata(error: Exception) -> dict[str, str | int | None]:
     return _diagnostic_metadata(error)
 
 
+def safe_generation_error_message(category: str, *, partial: bool = False) -> str:
+    """Return a distinct, guest-facing message for text generation failures.
+
+    The message never contains provider payloads, keys, transcripts or stack
+    traces. Distinguishing quota, outages and timeouts avoids showing the same
+    generic "temporarily unavailable" line for every failure.
+    """
+
+    if partial:
+        return "The assistant's response was interrupted. Please try again."
+    return {
+        "quota": (
+            "The online assistant has reached its current usage limit. "
+            "Please wait a moment and try again, or ask our front desk."
+        ),
+        "timeout": (
+            "The online assistant took too long to respond. "
+            "Please try again or ask our front desk."
+        ),
+        "authentication": (
+            "The online assistant is not configured right now. "
+            "Please ask our front desk."
+        ),
+        "temporary_outage": (
+            "I am sorry, the online assistant is temporarily unavailable. "
+            "Please try again or ask our front desk."
+        ),
+    }.get(
+        category,
+        "I am sorry, the online assistant could not answer right now. "
+        "Please try again or ask our front desk.",
+    )
+
+
 def gemini_error_category(error: Exception) -> str:
     status = _status_code(error)
     message = str(error).lower()

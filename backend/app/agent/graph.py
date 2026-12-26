@@ -14,7 +14,7 @@ from backend.app.models.models import ConversationSession
 from backend.app.services.gemini_service import GeminiService
 from backend.app.services.rag_service import GeminiEmbeddingProvider, HotelKnowledgeIndex
 from backend.app.services.reservation_service import create_reservation
-from shared.gemini_runtime import gemini_error_category
+from shared.gemini_runtime import gemini_error_category, safe_generation_error_message
 from backend.app.core.config import (
     GEMINI_API_KEY,
     GEMINI_EMBEDDING_MODEL,
@@ -357,12 +357,13 @@ def generate_response(state: GraphState) -> GraphState:
             try:
                 response = gemini.generate(prompt)
             except Exception as error:
+                category = gemini_error_category(error)
                 LOGGER.warning(
                     "Gemini text generation failed turn_id=%s category=%s",
                     state.get("turn_id", "-"),
-                    gemini_error_category(error),
+                    category,
                 )
-                response = "I am sorry, the online assistant is temporarily unavailable. Please try again or ask our front desk."
+                response = safe_generation_error_message(category)
         else:
             response = state["retrieved_knowledge"][0]["text"] if state["retrieved_knowledge"] else (
                 "I do not have that detail in the available hotel knowledge."

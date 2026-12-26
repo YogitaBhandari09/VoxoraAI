@@ -1,5 +1,10 @@
 export declare function isAbortError(error: unknown): boolean;
 export declare function streamErrorMessage(error: unknown): string;
+export declare function textResponseError(
+  response: Response,
+  fallback: string,
+): Promise<string>;
+export declare function tryAcquireFlag(flag: { current: boolean }): boolean;
 export declare function isComposerBusy(status: string): boolean;
 export declare function statusAfterStream(input: {
   turnActive: boolean;

@@ -16,6 +16,38 @@ export function streamErrorMessage(error) {
   return "The response was interrupted. Please try again.";
 }
 
+export async function textResponseError(response, fallback) {
+  try {
+    const body = await response.json();
+    if (typeof body.detail === "string" && body.detail.trim()) return body.detail;
+  } catch {
+    // Use the status-specific fallback when the server does not return JSON.
+  }
+
+  if (response.status === 429) {
+    return "The online assistant has reached its current usage limit. Please wait a moment and try again, or ask our front desk.";
+  }
+  if (response.status === 503) {
+    return "The online assistant is temporarily unavailable. Please try again or ask our front desk.";
+  }
+  if (response.status === 504) {
+    return "The online assistant took too long to respond. Please try again or ask our front desk.";
+  }
+  if (response.status === 401 || response.status === 403) {
+    return "The online assistant is not configured right now. Please ask our front desk.";
+  }
+  if (response.status >= 500) {
+    return "The server had a problem answering that message. Please try again.";
+  }
+  return fallback;
+}
+
+export function tryAcquireFlag(flag) {
+  if (!flag || flag.current) return false;
+  flag.current = true;
+  return true;
+}
+
 export function isComposerBusy(status) {
   return (
     status === "connecting" ||
@@ -39,6 +71,7 @@ export async function consumeNdjsonStream(response, { onEvent, signal } = {}) {
   const decoder = new TextDecoder();
   let buffer = "";
   let doneEventSeen = false;
+  let streamClosed = false;
   let errorEvent = null;
 
   const handleLine = (rawLine) => {
@@ -64,6 +97,7 @@ export async function consumeNdjsonStream(response, { onEvent, signal } = {}) {
       }
       const { done, value } = await reader.read();
       if (done) {
+        streamClosed = true;
         buffer += decoder.decode();
         if (buffer.trim()) handleLine(buffer);
         buffer = "";
@@ -78,17 +112,25 @@ export async function consumeNdjsonStream(response, { onEvent, signal } = {}) {
       }
     }
   } catch (error) {
-    try {
-      await reader.cancel();
-    } catch {
-      // The stream may already be closed or cancelled.
+    if (!streamClosed) {
+      try {
+        await reader.cancel();
+      } catch {
+        // The stream may already be closed or cancelled.
+      }
     }
     throw error;
   } finally {
-    try {
-      await reader.cancel();
-    } catch {
-      // The stream may already be closed or cancelled.
+    if (!streamClosed) {
+      // Only cancel when we stopped before the server closed the response
+      // (for example right after the `done` event or after an abort).
+      // Cancelling an already finished response marks it as ERR_ABORTED in
+      // browser devtools even though the whole answer was received.
+      try {
+        await reader.cancel();
+      } catch {
+        // The stream may already be closed or cancelled.
+      }
     }
     try {
       reader.releaseLock();

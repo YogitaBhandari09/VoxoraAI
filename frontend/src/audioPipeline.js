@@ -1,4 +1,10 @@
-export function createAudioUploadForm(sessionId, language, blob, recordingType) {
+export function createAudioUploadForm(
+  sessionId,
+  language,
+  blob,
+  recordingType,
+  { voiceMode = true } = {},
+) {
   if (!blob.size) {
     throw new Error("No audio was captured. Please try recording again.");
   }
@@ -12,6 +18,7 @@ export function createAudioUploadForm(sessionId, language, blob, recordingType) 
   const form = new FormData();
   form.append("session_id", sessionId);
   form.append("language", language);
+  form.set("voice_mode", voiceMode ? "true" : "false");
   form.append("audio", blob, `guest-recording.${extension}`);
   return form;
 }
@@ -77,6 +84,30 @@ export async function recordingToWavBlob(blob) {
   return encodePcm16Wav(samples, TARGET_SAMPLE_RATE);
 }
 
+export function decodeAudioBase64(audioBase64) {
+  if (typeof audioBase64 !== "string" || !audioBase64.trim()) {
+    throw new Error("Speech service returned an empty audio response.");
+  }
+  const normalized = audioBase64.replace(/\s+/g, "");
+  if (normalized.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(normalized)) {
+    throw new Error("Speech service returned invalid audio data.");
+  }
+  let binary;
+  try {
+    binary = globalThis.atob(normalized);
+  } catch {
+    throw new Error("Speech service returned invalid audio data.");
+  }
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index += 1) {
+    bytes[index] = binary.charCodeAt(index);
+  }
+  if (!bytes.length) {
+    throw new Error("Speech service returned an empty audio response.");
+  }
+  return bytes;
+}
+
 export function audioDataUrl(data) {
   if (!data || typeof data.audio_base64 !== "string" || !data.audio_base64.trim()) {
     throw new Error("Speech service returned an empty audio response.");
@@ -85,5 +116,7 @@ export function audioDataUrl(data) {
   if (typeof mimeType !== "string" || !mimeType.toLowerCase().startsWith("audio/")) {
     throw new Error("Speech service returned an unsupported audio format.");
   }
-  return `data:${mimeType};base64,${data.audio_base64}`;
+  decodeAudioBase64(data.audio_base64);
+  const base64 = data.audio_base64.replace(/\s+/g, "");
+  return `data:${mimeType};base64,${base64}`;
 }
